@@ -28,6 +28,38 @@ async function bingCall(endpoint,siteUrl,apiKey,params={}){
   return list;
 }
 const bingDailyJobs=new WeakMap();
+const bingDetailJobs=new WeakMap();
+export async function syncBingKeywordDetails(store,{keyword,force=false}={}){
+ keyword=String(keyword||'').trim();if(!keyword||keyword.length>500)throw Error('请提供不超过500字的关键词');
+ const s=await store.read(),cacheKey='q:'+keyword,cached=s.bingKeywordDetails?.[cacheKey];
+ if(!force&&cached&&Date.now()-Date.parse(cached.fetchedAt)<3600000)return cached;
+ if(!s.credentials?.bingApiKey)throw Error('请先配置 Bing API Key');
+ if(!bingDetailJobs.has(store))bingDetailJobs.set(store,new Map());
+ const jobs=bingDetailJobs.get(store),jobKey=JSON.stringify([s.activeBrandId,keyword]);
+ if(jobs.has(jobKey))return jobs.get(jobKey);
+ const run=async()=>{
+ const site=s.credentials.bingSiteUrl||'https://'+s.brand.domain+'/',key=s.credentials.bingApiKey;
+ let last=0;const call=async(endpoint,params)=>{const wait=1000-(Date.now()-last);if(wait>0)await new Promise(r=>setTimeout(r,wait));last=Date.now();return bingCall(endpoint,site,key,params);};
+ const pageStats=await call('GetQueryPageStats',{query:keyword});
+ const urls=[...new Set(pageStats.map(p=>String(p.Query||p.Page||p.Url||'')).filter(p=>/^https?:\/\//.test(p)))];
+ const result={keyword,site,fetchedAt:new Date().toISOString(),pages:[],errors:[],basis:'API统计快照；起止区间未提供，不等于后台三个月全量'};
+ const totals=new Map((s.records||[]).filter(r=>r.kind==='seo'&&r.dimension==='snapshot-query'&&r.keyword===keyword&&!r.invalidatedAt&&(s.imports||[]).some(b=>b.id===r.batchId&&!b.revoked&&b.api&&/bing/i.test(b.provider||b.sourceLabel||''))).map(r=>[isoDate(r.date),r.impressions]));
+ for(const page of urls){
+  const snapshots=pageStats.filter(p=>String(p.Query||p.Page||p.Url||'')===page).map(p=>({date:isoDate(p.Date),clicks:num(p.Clicks),impressions:num(p.Impressions),apiPosition:num(p.AvgImpressionPosition),positions:[],detailImpressions:0,detailPosition:null}));
+  let rows=[];try{rows=await call('GetQueryPageDetailStats',{query:keyword,page});}catch(e){result.errors.push(e.message);if(/ThrottleHost|throttl|HTTP 429/i.test(e.message)){result.pages.push({page,snapshots});break;}}
+  for(const snap of snapshots){
+   snap.positions=rows.filter(r=>isoDate(r.Date)===snap.date&&num(r.Position)>0&&num(r.Impressions)!==null).map(r=>({position:num(r.Position),impressions:num(r.Impressions),clicks:num(r.Clicks)}));
+   snap.detailImpressions=snap.positions.reduce((n,r)=>n+r.impressions,0);
+   if(snap.detailImpressions>0)snap.detailPosition=snap.positions.reduce((n,r)=>n+r.position*r.impressions,0)/snap.detailImpressions;
+   snap.complete=snap.impressions!==null&&snap.impressions>0&&snap.detailImpressions===snap.impressions;
+  }
+  result.pages.push({page,snapshots});
+ }
+ result.coverage=[...new Set(result.pages.flatMap(p=>p.snapshots.map(r=>r.date)).filter(Boolean))].sort().reverse().map(date=>{const observed=result.pages.flatMap(p=>p.snapshots.filter(r=>r.date===date)).reduce((n,r)=>n+(r.impressions||0),0),total=totals.get(date)??null;return {date,observedImpressions:observed,totalImpressions:total,complete:total!==null&&total===observed&&result.errors.length===0};});
+ await store.mutate(state=>{state.bingKeywordDetails||={};state.bingKeywordDetails[cacheKey]=result;});return result;
+ };
+ const promise=Promise.resolve().then(()=>store.withBrand?store.withBrand(s.activeBrandId,run):run()).finally(()=>jobs.delete(jobKey));jobs.set(jobKey,promise);return promise;
+}
 function jobMap(store){if(!bingDailyJobs.has(store))bingDailyJobs.set(store,new Map());return bingDailyJobs.get(store);}
 export async function syncBing(store){
  const state=await store.read(),brand=state.activeBrandId||'legacy',jobs=jobMap(store),existing=jobs.get(brand);
@@ -44,17 +76,23 @@ export function ensureBingDailyData(store,state){
  return {status:job.status==='completed'?'empty':job.status,rows:0,error:job.error||''};
 }
 async function fetchBingData(store){
+  // Pace requests and stop sending after host throttling; keep successful rows.
+  let lastRequest=0,throttled=false;
+  const request=async(endpoint,site,key,params)=>{
+    if(throttled)throw Error('Bing 已限流，本次剩余请求已暂停，请稍后同步');
+    const wait=1000-(Date.now()-lastRequest);if(wait>0)await new Promise(r=>setTimeout(r,wait));
+    lastRequest=Date.now();
+    try{return await bingCall(endpoint,site,key,params);}catch(e){if(/ThrottleHost|throttl|HTTP 429/i.test(e.message))throttled=true;throw e;}
+  };
   const s=await store.read();
   const key=s.credentials?.bingApiKey;
   if(!key)throw Error('请先在「品牌与数据源」保存 Bing API Key');
   const siteUrl=s.credentials?.bingSiteUrl||('https://'+(s.brand?.domain||'dshdesktop.com')+'/');
   const today=new Date().toISOString();
   // 三个接口独立容错：任一失败不拖垮其余；全部失败才整体报错。
-  const [queries,pages,daily]=await Promise.all([
-    bingCall('GetQueryStats',siteUrl,key).catch(e=>({error:e.message})),
-    bingCall('GetPageStats',siteUrl,key).catch(e=>({error:e.message})),
-    bingCall('GetRankAndTrafficStats',siteUrl,key).catch(e=>({error:e.message})),
-  ]);
+  const queries=await request('GetQueryStats',siteUrl,key).catch(e=>({error:e.message}));
+  const pages=await request('GetPageStats',siteUrl,key).catch(e=>({error:e.message}));
+  const daily=await request('GetRankAndTrafficStats',siteUrl,key).catch(e=>({error:e.message}));
   const errors=[queries,pages,daily].filter(x=>!Array.isArray(x)).map(x=>x.error);
   if(errors.length===3)throw Error(errors[0]);
   const records=[];
@@ -70,8 +108,9 @@ async function fetchBingData(store){
   // Per-query daily traffic is a distinct dimension; snapshot totals are never substituted.
   const dailyQueries=[...new Set(records.filter(r=>r.dimension==='snapshot-query').map(r=>r.keyword))];
   let queryDailyEmpty=0,queryDailyFailed=0,queryDailyRejected=0;
-  for(let i=0;i<dailyQueries.length;i+=3){
-    const results=await Promise.all(dailyQueries.slice(i,i+3).map(query=>bingCall('GetQueryTrafficStats',siteUrl,key,{query}).then(rows=>({query,rows})).catch(e=>({query,error:e.message}))));
+  for(let i=0;i<dailyQueries.length;i++){
+    const query=dailyQueries[i];
+    const results=[await request('GetQueryTrafficStats',siteUrl,key,{query}).then(rows=>({query,rows})).catch(e=>({query,error:e.message}))];
     for(const result of results){
       if(result.error){queryDailyFailed++;errors.push(result.error);continue;}
       if(!result.rows.length)queryDailyEmpty++;
@@ -85,9 +124,9 @@ async function fetchBingData(store){
   // 页面列表是热门页集合；关联覆盖仅限本次返回的页面，不声称全站完整。
   const relationPages=[...new Set(records.filter(r=>r.dimension==='snapshot-page').map(r=>r.page))];
   let relationEmpty=0,relationFailed=0,relationRejected=0;
-  for(let i=0;i<relationPages.length;i+=3){
-    const group=relationPages.slice(i,i+3);
-    const results=await Promise.all(group.map(page=>bingCall('GetPageQueryStats',siteUrl,key,{page}).then(rows=>({page,rows})).catch(e=>({page,error:e.message}))));
+  for(let i=0;i<relationPages.length;i++){
+    const page=relationPages[i];
+    const results=[await request('GetPageQueryStats',siteUrl,key,{page}).then(rows=>({page,rows})).catch(e=>({page,error:e.message}))];
     for(const result of results){
       if(result.error){relationFailed++;errors.push(result.error);continue;}
       if(!result.rows.length)relationEmpty++;
@@ -103,7 +142,7 @@ async function fetchBingData(store){
     records.push({kind:'seo',date,keyword:'（整站）',page:'',clicks:num(d.Clicks),impressions:num(d.Impressions),position:null,raw:d});
   }
   if(!records.length)throw Error('Bing 返回 0 条数据。站点刚验证时需要几天积累，请稍后再同步。');
-  return store.addSyncBatch({kind:'seo',sourceLabel:'Bing Webmaster API 自动同步',site:siteUrl,records,note:[errors.length?`部分接口失败：${errors.join('；')}`:'',`每日关键词查询 ${dailyQueries.length} 个词，接收 ${records.filter(r=>r.dimension==='query-daily').length} 行，空结果 ${queryDailyEmpty} 词，失败 ${queryDailyFailed} 词，丢弃 ${queryDailyRejected} 行；仅覆盖接口返回的热门词；关键词快照收到 ${Array.isArray(queries)?queries.length:0} 行 / 接收 ${records.filter(r=>r.dimension==='snapshot-query').length} 行；页面收到 ${Array.isArray(pages)?pages.length:0} 行 / 接收 ${records.filter(r=>r.dimension==='snapshot-page').length} 行；关联查询 ${relationPages.length} 个页面，接收 ${records.filter(r=>r.dimension==='snapshot-query-page').length} 条词-页面明细，空结果 ${relationEmpty} 页，失败 ${relationFailed} 页，丢弃 ${relationRejected} 行；仅覆盖本次热门页列表，空结果不等于无对应关系；保留原始统计日期；快照明细统计区间未知，不作单日或三个月累计值；每日关键词仅按接口返回日期统计，缺失日期不补零`].filter(Boolean).join('；')});
+  return store.addSyncBatch({kind:'seo',sourceLabel:'Bing Webmaster API 自动同步',site:siteUrl,records,note:[errors.length?`部分接口失败：${[...new Set(errors)].join('；')}`:'',`每日关键词查询 ${dailyQueries.length} 个词，接收 ${records.filter(r=>r.dimension==='query-daily').length} 行，空结果 ${queryDailyEmpty} 词，失败 ${queryDailyFailed} 词，丢弃 ${queryDailyRejected} 行；仅覆盖接口返回的热门词；关键词快照收到 ${Array.isArray(queries)?queries.length:0} 行 / 接收 ${records.filter(r=>r.dimension==='snapshot-query').length} 行；页面收到 ${Array.isArray(pages)?pages.length:0} 行 / 接收 ${records.filter(r=>r.dimension==='snapshot-page').length} 行；关联查询 ${relationPages.length} 个页面，接收 ${records.filter(r=>r.dimension==='snapshot-query-page').length} 条词-页面明细，空结果 ${relationEmpty} 页，失败 ${relationFailed} 页，丢弃 ${relationRejected} 行；仅覆盖本次热门页列表，空结果不等于无对应关系；保留原始统计日期；快照明细统计区间未知，不作单日或三个月累计值；每日关键词仅按接口返回日期统计，缺失日期不补零`].filter(Boolean).join('；')});
 }
 
 async function cfJson(path,token,init={}){
@@ -263,3 +302,6 @@ export async function syncGsc(store){
   if(!records.length)throw Error('GSC 返回 0 条数据。站点刚验证或刚添加用户时需要几天积累，请稍后再同步。');
   return store.addSyncBatch({kind:'seo',sourceLabel:'Google Search Console API 自动同步',site:siteUrl,records,note:errors.length?`部分查询失败：${errors.join('；')}`:''});
 }
+
+export async function syncBingDemand(store,{keywords=['dsh','dsh desktop','deepseek harness']}={}){
+const s=await store.read();if(!s.credentials?.bingApiKey)throw Error('请先配置Bing Key');if(!Array.isArray(keywords)||keywords.length>12)throw Error('每次最多12个词');const series=[];for(const keyword of keywords){const rows=await bingCall('GetKeywordStats',s.credentials.bingSiteUrl||s.brand.officialUrl,s.credentials.bingApiKey,{q:String(keyword),country:'',language:''});series.push({keyword:String(keyword),rows:rows.map(r=>({date:isoDate(r.Date).slice(0,10),impressions:num(r.Impressions),broadImpressions:num(r.BroadImpressions)}))});}const result={fetchedAt:new Date().toISOString(),country:'All',language:'All',series};await store.mutate(x=>{x.searchDemand||={};x.searchDemand.bing=result;});return {keywords:series.length};}

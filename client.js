@@ -1,4 +1,38 @@
 window.__ModuleLoader__.load({id:'dsh-seo-geo-workbench',factory(require){
+function boardGeoTests(state,count=8,filters={}){
+ const rows=analyse(state,filters).geo,taskBatch=new Map((state.tasks||[]).map(t=>[t.id,t.batchId])),batches=new Map((state.batches||[]).map(b=>[b.id,b])),groups=new Map();
+ for(const r of rows){const id=taskBatch.get(r.taskId)||r.batchId;if(!id)continue;if(!groups.has(id))groups.set(id,[]);groups.get(id).push(r);}
+ const tests=[...groups].map(([id,items])=>{const batch=batches.get(id),time=new Date(batch?.createdAt||items.map(r=>r.date).sort()[0]),timestamp=time.getTime(),date=shanghaiDay(time),label=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(time),a=analyse({...state,records:items},filters);return {id,date,from:date,to:date,current:false,testPeriod:true,timestamp,label,name:label+' 测试',batchName:batch?.name||'导入测试',a,total:a.geo.length,ours:a.entity.ours,cited:a.cited,rival:a.entity.rival};}).sort((a,b)=>a.timestamp-b.timestamp||a.id.localeCompare(b.id)).slice(-count);
+ return tests;
+}
+function boardSourceTotals(week,state,provider){
+ const rows=week.a.seo.filter(r=>isSearchDaily(r)&&searchProvider(r,state)===provider),sum=key=>{const values=rows.map(r=>r[key]).filter(Number.isFinite);return values.length?values.reduce((n,v)=>n+v,0):null;};
+ const clicks=sum('clicks'),impressions=sum('impressions');return {clicks,impressions,ctr:clicks!==null&&impressions>0?clicks/impressions:null,days:new Set(rows.filter(r=>Number.isFinite(r.clicks)||Number.isFinite(r.impressions)).map(r=>shanghaiDay(r.date))).size};
+}
+function boardMetricComparison(weeks,week,state,key,provider=''){
+ const previous=weeks.find(w=>w.from===new Date(Date.parse(week.from+'T00:00:00Z')-7*864e5).toISOString().slice(0,10));
+ const pick=w=>{if(!w)return [];if(key==='visits'){const rows=w.a.traffic.filter(r=>Number.isFinite(r.visits)),totals=rows.filter(r=>r.channel==='Cloudflare 全站');return totals.length?totals:rows;}return w.a.seo.filter(r=>isSearchDaily(r)&&Number.isFinite(r[key])&&(!provider||searchProvider(r,state)===provider));};
+ const currentRows=pick(week),priorRows=pick(previous),source=r=>key==='visits'?'Cloudflare':searchProvider(r,state),sources=[...new Set([...currentRows,...priorRows].map(source))].sort();
+ const offset=(r,w)=>Math.round((Date.parse(shanghaiDay(r.date)+'T00:00:00Z')-Date.parse(w.from+'T00:00:00Z'))/864e5);
+ const days=previous&&sources.length?Array.from({length:7},(_,i)=>i).filter(i=>sources.every(src=>currentRows.some(r=>source(r)===src&&offset(r,week)===i)&&priorRows.some(r=>source(r)===src&&offset(r,previous)===i))):[];
+ const sum=(rows,w)=>rows.filter(r=>days.includes(offset(r,w))).reduce((n,r)=>n+r[key],0),current=days.length?sum(currentRows,week):null,prior=days.length?sum(priorRows,previous):null;
+ const actual=currentRows.length?currentRows.reduce((n,r)=>n+r[key],0):null;
+ const dates=w=>days.map(i=>new Date(Date.parse(w.from+'T00:00:00Z')+i*864e5).toISOString().slice(5,10));
+ const label=w=>{const d=dates(w);return d.length===1?d[0]:d.length===days.at(-1)-days[0]+1?d[0]+'—'+d.at(-1):d.join('、');};
+ const utcFrom=days.length?new Date(Date.parse(week.from+'T00:00:00Z')+days[0]*864e5).toISOString().slice(0,10):'',utcEnd=days.length?new Date(Date.parse(week.from+'T00:00:00Z')+(days.at(-1)+1)*864e5).toISOString().slice(0,10):'';
+ return {actual,current,prior,days:days.length,sources,previous,utcFrom,utcEnd,period:days.length?label(week):'',priorPeriod:days.length?label(previous):'',change:prior>0?(current-prior)/prior:null};
+}
+function bingCoverageMessage(state,from='',to=''){
+ const active=new Set((state.imports||[]).filter(b=>!b.revoked).map(b=>b.id));
+ const rows=(state.records||[]).map(normalizeSearchRecord).filter(r=>r.kind==='seo'&&!r.invalidatedAt&&active.has(r.batchId)&&searchProvider(r,state)==='Bing');
+ const dates=rs=>rs.map(r=>shanghaiDay(r.date)).filter(Boolean).sort();
+ const daily=dates(rows.filter(r=>r.dimension==='query-daily'||r.keyword==='（整站）'));
+ const ranks=dates(rows.filter(r=>r.dimension==='snapshot-query'&&Number.isFinite(r.position)));
+ const latest=daily.at(-1),rank=ranks.at(-1);
+ const missing=from&&to&&!daily.some(d=>d>=from&&d<=to);
+ const sync=(state.syncs||[]).filter(s=>/bing/i.test(s.source||'')).at(-1);
+ return [latest?'Bing 日数据最新至 '+latest:'尚未取得 Bing 日数据',rank?'排名参考最新至 '+rank:'尚未取得 Bing 排名参考',missing?'所选周 '+from+' 至 '+to+' 尚未取得日数据，旧数据不会移入本周':'',/ThrottleHost|限流|throttl/i.test(sync?.note||'')?'最近同步受到 Bing 限流，数据可能不完整，请稍后同步':'', 'API 排名保留原始精度；整数显示为 x.0 不代表有额外小数精度'].filter(Boolean).join('；')+'。';
+}
 function bingWeeklyRankReference(state,keyword,from,to,site=''){
  const active=new Map((state.imports||[]).filter(b=>!b.revoked).map(b=>[b.id,b]));
  const host=v=>{try{return new URL(String(v).includes('://')?v:'https://'+v).hostname.replace(/^www\./,'');}catch{return String(v||'');}};
@@ -13,11 +47,12 @@ function classifyAiReferrer(value){
  return platforms.find(([,domains])=>domains.some(d=>host===d||host.endsWith('.'+d)))?.[0]||null;
 }
 function shanghaiDay(value){if(!value)return '';const d=new Date(value);return Number.isFinite(d.getTime())?new Date(d.getTime()+8*3600000).toISOString().slice(0,10):'';}
-function weekStart(value){const day=shanghaiDay(value);if(!day)return '';const d=new Date(day+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10);}
+function weekStart(value){const day=shanghaiDay(value);if(!day)return '';const d=new Date(day+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-d.getUTCDay());return d.toISOString().slice(0,10);}
 function normalizeSearchRecord(r){
  if(r.kind==='seo'&&r.keyword&&r.raw?.trafficEndpoint==='GetQueryTrafficStats'&&r.raw?.trafficQuery===r.keyword&&!r.page&&shanghaiDay(r.date))return {...r,dimension:'query-daily',date:r.date,position:null};
  return r;
 }
+function isSearchDaily(r){return r.keyword==='（整站）'||r.dimension==='daily'||(!r.keyword&&!r.page&&!r.dimension&&(Number.isFinite(r.clicks)||Number.isFinite(r.impressions)));}
 function weeklyAnalyses(state,count=8,filters={},now=new Date()){
  state={...state,records:state.records.map(normalizeSearchRecord)};
  const current=weekStart(now),first=new Date(current+'T00:00:00Z');first.setUTCDate(first.getUTCDate()-7*(count-1));
@@ -26,18 +61,50 @@ function weeklyAnalyses(state,count=8,filters={},now=new Date()){
  const a=analyse({...state,records},filters);
  // Site totals, query dimensions and page dimensions describe the same clicks.
  // Choose a single dimension per source rather than adding them together.
- const chosen=[];for(const source of new Set(a.seo.map(r=>searchProvider(r,state)))){const rs=a.seo.filter(r=>searchProvider(r,state)===source),daily=rs.filter(r=>r.keyword==='（整站）'||r.dimension==='daily'),queries=rs.filter(r=>r.keyword&&r.keyword!=='（整站）');chosen.push(...(daily.length?daily:queries.length?queries:rs.filter(r=>r.page)));}
- const clicks=chosen.reduce((n,r)=>n+(r.clicks||0),0),impressions=chosen.reduce((n,r)=>n+(r.impressions||0),0);a.seoAgg.totals={...a.seoAgg.totals,clicks,impressions,ctr:impressions?clicks/impressions:null};
+ const chosen=[];for(const source of new Set(a.seo.map(r=>searchProvider(r,state)))){const rs=a.seo.filter(r=>searchProvider(r,state)===source),daily=rs.filter(isSearchDaily),queries=rs.filter(r=>r.keyword&&r.keyword!=='（整站）');chosen.push(...(daily.length?daily:queries.length?queries:rs.filter(r=>r.page)));}
+ const metricSum=key=>{const values=chosen.map(r=>r[key]).filter(Number.isFinite);return values.length?values.reduce((n,v)=>n+v,0):null;};
+ const clicks=metricSum('clicks'),impressions=metricSum('impressions');a.seoAgg.totals={...a.seoAgg.totals,clicks,impressions,ctr:Number.isFinite(clicks)&&impressions>0?clicks/impressions:null};
  return {id:from,date:from,from,to,current:from===current,name:from+' 至 '+to,a,total:a.geo.length,ours:a.entity.ours,cited:a.cited,rival:a.entity.rival};});
 }
 function searchProvider(r,state){const b=(state.imports||[]).find(b=>b.id===r.batchId);const source=r.provider||b?.provider||b?.sourceLabel||r.location||'';return /bing/i.test(source)?'Bing':/google search console|gsc/i.test(source)?'GSC':/cloudflare/i.test(source)?'Cloudflare':'文件导入';}
 function isUnweeklyRecord(r,state){r=normalizeSearchRecord(r);const b=(state.imports||[]).find(b=>b.id===r.batchId);return !!((r.kind==='seo'&&!r.date&&(r.keyword||r.page))||r.dateRange||r.periodFrom||r.periodTo||String(r.dimension||'').startsWith('snapshot')||r.metrics?.periodType==='cumulative'||parseDateRange(r.raw?.['日期范围']||r.raw?.['Date range'])||(r.kind==='seo'&&searchProvider(r,state)==='Bing'&&b?.api&&r.keyword!=='（整站）'&&r.dimension!=='query-daily'));}
+function weeklyCoverage(week,state){
+ const sourceDays=[...new Set(week.a.seo.map(r=>searchProvider(r,state)))].map(source=>{
+  const rows=week.a.seo.filter(r=>searchProvider(r,state)===source);
+  const totals=rows.filter(isSearchDaily);
+  const days=new Set((totals.length?totals:rows).map(r=>shanghaiDay(r.date)).filter(d=>d>=week.from&&d<=week.to)).size;
+  return {source,days};
+ });
+ const trafficDays=new Set(week.a.traffic.map(r=>shanghaiDay(r.date)).filter(d=>d>=week.from&&d<=week.to)).size;
+ return {searchDays:sourceDays.length?Math.min(...sourceDays.map(x=>x.days)):0,trafficDays,sourceDays,searchLabel:sourceDays.length?sourceDays.map(x=>x.source+' '+x.days+'/7天').join('；'):'暂无搜索数据',trafficLabel:'Cloudflare '+trafficDays+'/7天'};
+}
+function importedPageReport(state,source,from,to){
+ const candidates=(state.imports||[]).filter(b=>!b.revoked&&!b.api&&searchProvider({batchId:b.id},state)===source).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+ for(const batch of candidates){const rows=(state.records||[]).filter(r=>r.batchId===batch.id&&r.kind==='seo'&&r.page&&!r.invalidatedAt&&r.periodFrom&&r.periodFrom<=to&&r.periodTo>=from);if(rows.length)return {rows,label:rows[0].periodFrom+' 至 '+rows[0].periodTo};}
+ return {rows:[],label:''};
+}
+function keywordReportComparison(state,source,from,to){
+ const batches=(state.imports||[]).filter(b=>!b.revoked&&!b.api&&searchProvider({batchId:b.id},state)===source);
+ const candidates=batches.map(b=>{const rows=(state.records||[]).filter(r=>r.batchId===b.id&&r.kind==='seo'&&r.keyword&&r.keyword!=='（整站）'&&!r.page&&!r.invalidatedAt);const first=rows[0];return {b,rows,from:first?.periodFrom||'',to:first?.periodTo||''};}).filter(x=>x.rows.length).sort((a,b)=>String(b.b.createdAt).localeCompare(String(a.b.createdAt)));
+ const current=candidates.find(x=>!x.from||x.from<=to&&x.to>=from);
+ if(!current)return {rows:[],label:'暂无导入报表',previousLabel:'无',comparable:false};
+ const previous=candidates.find(x=>x!==current&&x.b.createdAt<current.b.createdAt&&(!x.to||x.to<=current.from));
+ const label=x=>x?(x.from?x.from+' 至 '+x.to:x.b.sourceLabel||x.b.name):'无';
+ const prior=new Map((previous?.rows||[]).map(r=>[r.keyword,r]));
+ const comparable=!!(previous&&current.from&&previous.from&&previous.to<current.from&&Date.parse(current.from)-Date.parse(previous.to)===864e5&&Date.parse(current.to)-Date.parse(current.from)===Date.parse(previous.to)-Date.parse(previous.from));
+ return {label:label(current),previousLabel:label(previous),comparable,rows:current.rows.map(r=>{const p=prior.get(r.keyword);return {name:r.keyword,source,clicks:r.clicks,impressions:r.impressions,ctr:r.impressions>0?r.clicks/r.impressions:null,position:r.position,previousPosition:p?.position??null,positionChange:Number.isFinite(r.position)&&Number.isFinite(p?.position)?p.position-r.position:null};})};
+}
+function bingPortalSnapshots(state){
+ const batch=(state.imports||[]).filter(b=>!b.revoked&&/^Bing 后台报表/.test(b.sourceLabel||'')).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+ if(!batch)return [];
+ return (state.records||[]).filter(r=>r.batchId===batch.id&&r.kind==='seo'&&r.keyword&&!r.page&&!r.invalidatedAt).map(r=>({name:r.keyword,source:'Bing',site:batch.site||state.brand?.domain||'未知',date:batch.sourceLabel.replace(/^Bing 后台报表[：:]?\s*/,''),impressions:r.impressions,clicks:r.clicks,position:r.position,ctr:r.impressions>0?r.clicks/r.impressions:null,basis:'Bing 后台原始报表'}));
+}
 function latestKeywordSnapshots(state){
  const latest=new Map(),rows=[];
  const normalizeSite=value=>{let site=String(value||'').trim().toLowerCase();if(!site)return '';try{return new URL(site.includes('://')?site:'https://'+site).hostname.replace(/^www\./,'');}catch{return site;}};
  for(const r of state.records||[]){
   const batch=(state.imports||[]).find(b=>b.id===r.batchId);
-  if(r.kind!=='seo'||!r.keyword||r.keyword==='（整站）'||r.page||r.invalidatedAt||batch?.revoked||!isUnweeklyRecord(r,state))continue;
+  if(r.kind!=='seo'||!r.keyword||r.keyword==='（整站）'||r.page||r.invalidatedAt||batch?.revoked||/^Bing 后台报表/.test(batch?.sourceLabel||'')||!isUnweeklyRecord(r,state))continue;
   const source=searchProvider(r,state),site=normalizeSite(r.site||batch?.site);
   const signature=JSON.stringify([source,r.keyword,shanghaiDay(r.date),r.impressions??null,r.clicks??null,r.position??null]);
   rows.push({r,batch,source,site,signature});
@@ -65,8 +132,8 @@ const FIELDS = {
   platform:['platform','platformId','平台','模型平台'],date:['sampled_at','sampledAt','date','日期','采样时间','时间','日期范围','Date range'],
   citations:['citations','引用','引用链接'],searchedSources:['searchedSources','searched','检索来源','搜索来源','检索列表','参考资料'],sourceUrl:['source_url','pageUrl','来源链接','对话链接'],
   group:['group','题型','问题类型'],mode:['search_mode','searchMode','搜索模式'],locale:['locale','语言'],region:['region','地区'],
-  keyword:['keyword','关键词','搜索词'],page:['page','url','页面','落地页'],clicks:['clicks','点击','点击次数'],impressions:['impressions','曝光','展示次数','展示'],
-  visits:['visits','访问量','sessions'],downloads:['downloads','下载量'],channel:['channel','渠道','来源'],position:['position','排名','平均排名']
+  keyword:['keyword','keywords','query','关键词','搜索词'],page:['page','url','页面','落地页'],clicks:['clicks','点击','点击次数'],impressions:['impressions','曝光','展示次数','展示'],
+  visits:['visits','访问量','sessions'],downloads:['downloads','下载量'],channel:['channel','渠道','来源'],position:['position','Avg. Position','Avg Position','Average Position','平均位置','排名','平均排名']
 };
 function publicUrl(value) {
   let u; try {u=new URL(value);} catch {throw Error('请输入完整的 HTTPS 网站地址');}
@@ -75,6 +142,19 @@ function publicUrl(value) {
 }
 function safeUrl(value) { try {const u=new URL(value); return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password?u.href:'';} catch{return '';}}
 function mappingFor(headers) {return Object.fromEntries(Object.entries(FIELDS).map(([key,names])=>[key,headers.find(h=>names.some(n=>n.toLowerCase()===h.toLowerCase().trim()))||'']));}
+function parseBingPortalCSV(text){
+ try{return parseCSV(text);}catch(error){
+  const lines=String(text).replace(/^\uFEFF/,'').trimEnd().split(/\r?\n/);
+  if(lines[0]!== '"Keyword","Impressions","Clicks","CTR","Avg. Position"')throw error;
+  return lines.slice(1).map((line,index)=>{
+   // Bing's own export can leave a quote inside the keyword unescaped.
+   // Recover only its exact five-column numeric suffix, never arbitrary CSV.
+   const m=/^"(.*)","(\d+)","(\d+)","([\d.eE+%-]+)","([\d.eE+-]+)"$/.exec(line);
+   if(!m||!Number.isFinite(Number(m[5])))throw Error('Bing 导出第 '+(index+2)+' 行无法可靠解析');
+   return {Keyword:m[1].replaceAll('""','"'),Impressions:m[2],Clicks:m[3],CTR:m[4],'Avg. Position':m[5]};
+  });
+ }
+}
 function parseCSV(text) {
   const delimiter=text.split(/\r?\n/)[0].includes('\t')?'\t':',';
   const rows=[]; let row=[], cell='', quoted=false;
@@ -193,9 +273,8 @@ function entitySignalScan(r,brand=initialState().brand){
   if(/github\.com[\s/]*dataelem(?:ent)?/i.test(text)||repoTextRe.test(text))ours.push('正文出现 GitHub 官方仓库 dataelement/dsh*');
   // DataElem 锚定必须是"出品关系"句式：裸关键词会误伤"（anywhere-labs、dataelement、qufei1993 等）都是非官方"这类把官方组织列进 fork 名单的回答。
   if(/\bDSH(?:\s+Desktop)?\s+by\s+DataElem(?:ent)?\b/i.test(text)||/\bDataElem(?:ent)?\b.{0,16}(?:出品|开发|旗下|维护|打造|构建|发布).{0,16}\bDSH(?:\s+Desktop)?\b/i.test(text)||/\bDSH(?:\s+Desktop)?\b.{0,16}(?:出品|开发|旗下|维护|打造|构建|发布).{0,16}\bDataElem(?:ent)?\b/i.test(text)||/\bDSH(?:\s+Desktop)?\b.{0,12}(?:由|是|来自).{0,12}\bDataElem(?:ent)?\b/i.test(text))ours.push('正文写明 DSH Desktop by DataElem');
-  // 问题锚定：问句自带官网域名或官方仓库地址时，整条问答的主体即我方
-  if(domainRe.test(question))ours.push('问题锚定官网域名 '+domain);
-  if(/github\.com[\s/]*dataelem(?:ent)?/i.test(question)||repoTextRe.test(question))ours.push('问题锚定官方仓库 dataelement/dsh*');
+  // A prompt naming our website is not evidence that the answer identified us.
+  if(/\bDSH\s+Desktop\s*\n(?:全称[：:]\s*)?DeepSeek\s+Harness\s+Desktop[，,]\s*是\s+DataElem(?:ent)?\s*团队(?:开发|出品)/i.test(text))ours.push('正文明确写明 Dataelem 团队开发 DSH Desktop');
   // 竞品信号：除官方之外的一切同名产品——配置的同名实体名单与内置名单取并集（老数据自动获得新增实体）、非官方同名仓库、非官方同名站点
   const rivals=[...new Set([...(Array.isArray(brand.entityRivals)?brand.entityRivals:[]),...DEFAULT_ENTITY_RIVALS])].map(x=>String(x).trim()).filter(Boolean);
   const citeText=cites.join(' ').toLowerCase();
@@ -221,8 +300,79 @@ function autoJudgeEntity(r,brand=initialState().brand){
   const entity=ours.length&&rival.length?'mixed':ours.length?'ours':rival.length?'rival':'';
   return {entity,signals:[...ours,...rival],source:'auto'};
 }
+// Compare one answer for each shared platform/question using the same rules in both
+// periods. Stored manual/AI judgements remain evidence, never comparison inputs.
+// Callers supply the valid GEO rows from analyse(); missing/ambiguous pairs are
+// excluded from both denominators, while new/removed platforms stay separate.
+function compareGeoCohort(previousRecords=[],currentRecords=[],brand={}){
+  const previousRows=Array.isArray(previousRecords)?previousRecords:[];
+  const currentRows=Array.isArray(currentRecords)?currentRecords:[];
+  const normalized=value=>String(value??'').trim().replace(/\s+/g,' ');
+  const platform=row=>{
+    const values=[row?.platformId,row?.platform].map(normalized).filter(Boolean);
+    const preset=PRESETS.find(p=>values.some(value=>value.toLowerCase()===p.id.toLowerCase()||value.toLowerCase()===p.name.toLowerCase()));
+    const name=preset?.name||normalized(row?.platform)||normalized(row?.platformId);
+    return {key:preset?.id||name.toLowerCase(),name};
+  };
+  const index=rows=>{
+    const keys=new Map(),platforms=new Map();let missingIdentity=0;
+    for(const row of rows){
+      const p=platform(row),question=normalized(row?.question);
+      if(p.key){if(!platforms.has(p.key))platforms.set(p.key,{name:p.name,rows:[]});platforms.get(p.key).rows.push(row);}
+      if(!p.key||!question){missingIdentity++;continue;}
+      const key=JSON.stringify([p.key,question]);
+      if(!keys.has(key))keys.set(key,{platform:p.key,rows:[]});
+      keys.get(key).rows.push(row);
+    }
+    return {keys,platforms,missingIdentity};
+  };
+  const prior=index(previousRows),current=index(currentRows);
+  const pairedPrevious=[],pairedCurrent=[],matchedPlatforms=new Set();
+  for(const [key,before] of prior.keys){
+    const after=current.keys.get(key);
+    if(before.rows.length!==1||after?.rows.length!==1)continue;
+    pairedPrevious.push(before.rows[0]);pairedCurrent.push(after.rows[0]);matchedPlatforms.add(before.platform);
+  }
+  const domain=String(brand.domain||'').trim().toLowerCase().replace(/^www\./,'');
+  const siteHit=raw=>{try{return !!domain&&new URL(canonicalUrl(raw)).hostname.toLowerCase().replace(/^www\./,'')===domain;}catch{return false;}};
+  const summarize=rows=>{
+    const result={total:rows.length,ours:0,mixed:0,rival:0,unknown:0,cited:0,website:0};
+    for(const row of rows){
+      const entity=autoJudgeEntity(row,brand).entity;
+      result[['ours','mixed','rival'].includes(entity)?entity:'unknown']++;
+      const citations=Array.isArray(row.citations)?row.citations:[];
+      if(citations.some(raw=>isOfficialCitation(raw,brand)))result.cited++;
+      if(citations.some(siteHit))result.website++;
+    }
+    return result;
+  };
+  const order=key=>{const i=PRESETS.findIndex(p=>p.id===key);return i<0?PRESETS.length:i;};
+  const ordered=keys=>[...keys].sort((a,b)=>order(a)-order(b)||a.localeCompare(b));
+  const separate=(source,other)=>ordered([...source.platforms.keys()].filter(key=>!other.platforms.has(key))).map(key=>{
+    const p=source.platforms.get(key);return {name:p.name,...summarize(p.rows)};
+  });
+  const duplicates=idx=>new Set([...idx.keys].filter(([,bucket])=>bucket.rows.length>1).map(([key])=>key));
+  const previousDuplicates=duplicates(prior),currentDuplicates=duplicates(current);
+  return {
+    basis:'shared-platform-question-unified-rules',
+    previous:summarize(pairedPrevious),current:summarize(pairedCurrent),
+    platforms:ordered(matchedPlatforms).map(key=>prior.platforms.get(key).name),
+    addedPlatforms:separate(current,prior),removedPlatforms:separate(prior,current),
+    excluded:{previous:previousRows.length-pairedPrevious.length,current:currentRows.length-pairedCurrent.length,
+      duplicateKeys:{previous:previousDuplicates.size,current:currentDuplicates.size,either:new Set([...previousDuplicates,...currentDuplicates]).size},
+      missingIdentity:{previous:prior.missingIdentity,current:current.missingIdentity}},
+  };
+}
 function isOursSignal(r,brand=initialState().brand){
-  return r.entity==='ours'||entitySignalScan(r,brand).ours.length>0;
+  return resolvedEntity(r,brand).entity==='ours';
+}
+function resolvedEntity(r,brand=initialState().brand){
+ const manual=r.entity&&!['auto','auto-llm'].includes(r.entitySource);
+ if(manual)return {entity:r.entity,source:'manual',signals:r.entitySignals||[]};
+ const scan=autoJudgeEntity(r,brand);
+ if(scan.entity)return scan;
+ if(r.entity==='ours')return {entity:'unknown',source:r.entitySource||'auto',signals:['原始回答缺少可核验的我方归属证据，旧自动判定不计入本品']};
+ return {entity:r.entity||'',source:r.entitySource||'',signals:r.entitySignals||[]};
 }
 // Formal citation coverage, deduplicated per answer/hostname. Search results are not citations.
 function citationRanking(records,brand={}) {
@@ -268,8 +418,7 @@ function analyse(state,filter={}) {
   // 有效主体：人工判定优先；已固化的信号/LLM 判定按其来源计数；其余按确定性信号即时自主判定（官网/GitHub 仓库/DataElem 锚定 vs 同名实体）。
   // 判定写到全部有效 GEO 记录上（含筛选外），byBatch 与动作归因需要跨批次的同一口径。
   for(const r of allGeo){
-    if(r.entity){r.entityEffective=r.entity;r.entitySource=(r.entitySource==='auto'||r.entitySource==='auto-llm')&&r.entityJudgedAt?r.entitySource:'manual';r.entitySignals=r.entitySignals||[];}
-    else{const auto=autoJudgeEntity(r,state.brand);r.entityEffective=auto.entity;r.entitySource=auto.entity?'auto':'';r.entitySignals=auto.signals;}
+    const verdict=resolvedEntity(r,state.brand);r.entityEffective=verdict.entity;r.entitySource=verdict.source;r.entitySignals=verdict.signals;
   }
   const mentions=geo.filter(r=>state.brand.aliases.some(a=>containsBrand(r.answer,a)));
   const entityOurs=geo.filter(r=>r.entityEffective==='ours'),entityMixed=geo.filter(r=>r.entityEffective==='mixed'),entityRival=geo.filter(r=>r.entityEffective==='rival'),entityUnjudged=geo.filter(r=>!r.entityEffective||r.entityEffective==='unknown');
@@ -498,7 +647,22 @@ function reportActionPlan(state){
   actions.sort((a,b)=>a.priority.localeCompare(b.priority)||String(b.sourceAt).localeCompare(String(a.sourceAt))||a.ordinal-b.ordinal);
   return {report:current.sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)))[0]||null,reports:current,actions};
 }
+
+// Completion history survives replacement of the current recommendation list.
+function completedActionHistory(state,current=[]){
+ const catalog=new Map();
+ for(const report of state.reports||[]){
+  const parent=(state.reports||[]).find(r=>r.id===report.parentId);
+  const rows=report.kind==='seo-snapshot'?seoActionRows(report,parent):reportActionRows(report,state);
+  for(const row of rows){const key=reportActionKey(report,row.ordinal);catalog.set(key,{...row,key});}
+ }
+ for(const row of current)if(!catalog.has(row.key))catalog.set(row.key,row);
+ return Object.entries(state.actionStates||{}).filter(([,st])=>st.status==='done').map(([key,st])=>({...catalog.get(key),key,title:catalog.get(key)?.title||st.title||'历史已完成行动（'+key+'）',doneAt:st.doneAt||''})).sort((a,b)=>b.doneAt.localeCompare(a.doneAt));
+}
+
 const SG_CSS=`
+.sg-detail-dialog{width:min(1040px,calc(100vw - 32px));max-height:calc(100vh - 48px);padding:0;border:1px solid #e4e3dd;border-radius:14px;background:#fff;color:#16171a;overflow:auto;box-shadow:0 24px 80px #0003}.sg-detail-dialog::backdrop{background:#16203266}.sg-detail-dialog .sg-card{margin:0;border:0}.sg-detail-dialog .sg-table td{overflow-wrap:anywhere}
+
 .sg-app{--plane:#f6f6f4;--surface:#ffffff;--side:#fbfbfa;--ink:#16171a;--ink2:#52514e;--muted:#898781;--line:#e4e3dd;--line2:#efeeea;--grid:#e1e0d9;--accent:#2a78d6;--accent-ink:#1c5cab;--accent-wash:#eaf2fc;--good:#0ca30c;--good-text:#006300;--warn:#fab219;--serious:#ec835a;--crit:#d03b3b;--crit-text:#a32e2e;--s-ours:#2a78d6;--s-mixed:#4a3aa7;--s-rival:#eb6834;--s-unjudged:#898781;--s-none:#d9d8d2;--hover:#f0efeb;--todo-bg:#fff8e6;--todo-line:#f3dc9a;--todo-sep:#eedca0;position:absolute;inset:0;pointer-events:auto;background:var(--plane);color:var(--ink);font:14px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;display:grid;grid-template-columns:208px minmax(0,1fr);overflow:hidden;color-scheme:light}
 .sg-app *{box-sizing:border-box}
 .sg-app button,.sg-app input,.sg-app select,.sg-app textarea{font:inherit;color:inherit}
@@ -552,6 +716,27 @@ const SG_CSS=`
 .sg-kpi .sg-kpi-note{grid-column:1/3;font-size:12px;color:var(--muted)}
 `;
 const SG_CSS2=`
+.sg-search-scroll{overflow-x:auto}
+@container (width <= 760px){.sg-search-scroll .sg-search-columns{min-width:560px}.sg-search-scroll{padding-bottom:6px}}
+
+.sg-seo-split{display:grid;grid-template-columns:minmax(0,2.5fr) minmax(200px,1fr);gap:24px;margin-top:20px;align-items:stretch}.sg-seo-search{min-width:0}.sg-split-heading{display:flex;justify-content:space-between;gap:10px;align-items:center}.sg-split-heading>b{font-size:14px}.sg-split-heading>span{font-size:10px;color:var(--muted)}.sg-split-period{font-size:11px;color:var(--muted);line-height:1.8;margin:12px 0}.sg-search-columns{display:block;width:100%;height:auto;min-height:210px}.sg-seo-pv{border-left:1px solid var(--line);padding:14px 0 14px 24px;display:flex;flex-direction:column;justify-content:center;min-width:0}.sg-pv-label{font-size:12px;color:var(--muted)}.sg-pv-number{display:block;font-size:40px;letter-spacing:-1.5px;font-variant-numeric:tabular-nums;margin:18px 0 10px}.sg-pv-change{font-size:18px;color:#c35b17}.sg-pv-prior{font-size:12px;color:var(--muted);margin:12px 0 0}.sg-pv-time{font-size:10px;color:var(--muted);line-height:1.9;margin-top:16px}.sg-seo-search .sg-matrix-foot{margin-top:5px}
+@container (width <= 760px){.sg-seo-split{grid-template-columns:1fr;gap:16px}.sg-seo-pv{border-left:0;border-top:1px solid var(--line);padding:20px 0 0}.sg-pv-number{font-size:36px;margin:12px 0}.sg-search-columns{min-height:180px}.sg-split-heading{align-items:flex-start;flex-wrap:wrap}}
+
+.sg-seo-matrix{padding-top:18px}.sg-matrix-top{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:20px}.sg-matrix-top>div{display:flex;gap:15px;flex-wrap:wrap;font-size:12px}.sg-matrix-top>div>span{color:var(--muted)}.sg-matrix-top>p{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted);margin:0;white-space:nowrap}.sg-matrix-legend{display:inline-block;width:14px;height:5px;background:#6d7c9c;border-radius:3px}.sg-matrix-legend.prior{opacity:.3}.sg-matrix-legend.now{margin-left:8px}.sg-matrix-scroll{overflow:auto}.sg-seo-matrix table{width:100%;border-collapse:collapse;table-layout:fixed}.sg-seo-matrix th,.sg-seo-matrix td{border-bottom:1px solid var(--line);padding:18px 14px;vertical-align:middle;text-align:left}.sg-seo-matrix thead th{background:#f8faff;color:var(--source-color,var(--muted));font-weight:600;font-size:13px}.sg-seo-matrix thead i{display:inline-block;width:7px;height:7px;background:var(--source-color);border-radius:50%;margin-right:7px}.sg-seo-matrix tbody>tr>th{font-size:12px;font-weight:500;color:var(--ink2);white-space:nowrap}.sg-seo-matrix td.sg-matrix-wrapper{padding:0 14px}.sg-seo-matrix .sg-matrix-inner{margin:0;border:0;background:none}.sg-seo-matrix .sg-matrix-inner td{padding:20px 0;border:0;height:120px}.sg-matrix-result{display:flex;align-items:baseline;justify-content:space-between;gap:5px;margin-bottom:14px;flex-wrap:wrap}.sg-matrix-result>strong{font-size:21px;font-variant-numeric:tabular-nums;letter-spacing:-.5px}.sg-matrix-result>b{font-size:11px;color:var(--source-color);font-weight:600}.sg-matrix-bar{display:grid;grid-template-columns:minmax(20px,1fr) 48px;gap:8px;align-items:center;margin:7px 0}.sg-matrix-track{display:block;height:6px;background:#edf1f7;border-radius:3px;overflow:hidden}.sg-matrix-track>i{display:block;height:100%;background:var(--source-color);border-radius:3px}.sg-matrix-bar>small{font-size:10px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}.sg-matrix-na{text-align:center!important;color:#b9c2d0;font-size:18px}.sg-matrix-coverage{display:block;font-size:10px;color:var(--muted);line-height:1.5}.sg-matrix-foot{font-size:10px;color:var(--muted);line-height:1.7;margin:12px 0 0}
+@container (width <= 760px){.sg-matrix-top{align-items:flex-start;flex-wrap:wrap}.sg-matrix-top>div{display:grid;gap:5px}.sg-seo-matrix th,.sg-seo-matrix td{padding:10px 5px}.sg-seo-matrix td.sg-matrix-wrapper{padding:0 5px}.sg-matrix-result>strong{font-size:16px}.sg-matrix-result>b{font-size:10px}.sg-matrix-bar{grid-template-columns:1fr;gap:3px}.sg-matrix-bar>small{text-align:right;font-size:9px}.sg-seo-matrix thead th{font-size:11px}.sg-seo-matrix tbody>tr>th{font-size:10px;white-space:normal}.sg-seo-matrix thead i{display:none}.sg-matrix-result{gap:5px}.sg-seo-matrix .sg-matrix-inner td{height:130px}.sg-matrix-foot{font-size:10px}}
+
+.sg-unified-chart{padding-top:14px}.sg-unified-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.sg-unified-head>b{font-size:14px}.sg-unified-head>span{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:7px}.sg-unified-key{width:18px;height:6px;border-radius:3px;background:#7083a9;display:inline-block}.sg-unified-key.prior{opacity:.3}.sg-unified-key.now{margin-left:10px}.sg-unified-axis{position:relative;height:25px;margin:22px 152px 0 100px;color:var(--muted);font-size:10px}.sg-unified-axis>span{position:absolute;transform:translateX(-50%)}.sg-unified-row{display:grid;grid-template-columns:90px minmax(0,1fr) 65px;gap:10px;padding:18px 0;border-bottom:1px solid var(--line);align-items:center}.sg-unified-label b{display:block;color:var(--source-color);font-size:14px}.sg-unified-label small{display:block;margin-top:5px;font-size:11px;color:var(--muted)}.sg-unified-bar{display:grid;grid-template-columns:minmax(0,1fr) 72px;gap:15px;align-items:center;margin:9px 0}.sg-unified-bar>strong{text-align:right;font-size:14px;font-variant-numeric:tabular-nums}.sg-unified-track{height:12px;position:relative;background:#f0f3f8;border-radius:6px}.sg-unified-track>i{display:block;height:100%;background:var(--source-color);border-radius:6px}.sg-unified-track>em{position:absolute;top:-4px;height:20px;border-left:1px dashed #b9c4d5}.sg-unified-change{color:var(--source-color);text-align:right;font-size:16px}.sg-unified-period{display:block;color:var(--muted);font-size:10px;margin-top:10px}.sg-unified-extra{font-size:12px;color:var(--muted);margin:14px 0}.sg-unified-extra summary{cursor:pointer;color:var(--accent)}.sg-unified-current{font-size:11px;color:var(--muted);padding:12px;background:#f7f9fc;border-radius:8px;line-height:1.7}
+@container (width <= 760px){.sg-unified-row{grid-template-columns:67px minmax(0,1fr) 53px;gap:7px}.sg-unified-label b{font-size:12px}.sg-unified-change{font-size:13px}.sg-unified-bar{grid-template-columns:minmax(20px,1fr) 53px;gap:6px}.sg-unified-bar>strong{font-size:11px}.sg-unified-axis{margin-left:74px;margin-right:119px}.sg-unified-period{font-size:9px;line-height:1.6}}
+
+.sg-source-group .sg-seo-bars{border-top:0;background:#fafbfe;padding:16px 18px}.sg-seo-bar-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:17px}.sg-seo-bar-heading>b{font-size:13px}.sg-seo-bar-heading>strong{font-size:15px;color:var(--source-color);white-space:nowrap}.sg-seo-bar-row{display:grid;grid-template-columns:32px minmax(35px,1fr) 74px;align-items:center;gap:10px;margin:13px 0;font-size:12px}.sg-seo-bar-row>span{color:var(--muted)}.sg-seo-bar-row>strong{font-size:17px;text-align:right;font-variant-numeric:tabular-nums}.sg-seo-bar-track{height:14px;background:#e9edf5;border-radius:7px;overflow:hidden}.sg-seo-bar-track>i{display:block;height:100%;border-radius:7px;background:var(--source-color)}.sg-seo-bars>small{margin-top:8px}.sg-source-group .sg-one-card .sg-seo-bars{max-width:none}.sg-source-group .sg-compare-cards{gap:14px}
+@container (width <= 760px){.sg-source-group .sg-seo-bars{padding:14px 12px}.sg-seo-bar-row{grid-template-columns:28px minmax(25px,1fr) 64px;gap:7px}.sg-seo-bar-row>strong{font-size:15px}}
+
+.sg-source-groups{display:grid;gap:18px;margin-top:18px}.sg-source-group{border-left:3px solid var(--source-color);padding-left:14px;min-width:0}.sg-source-group>h3{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;font-size:14px;color:var(--source-color)}.sg-source-group>h3>small{font-size:11px;font-weight:400;color:var(--muted)}.sg-source-group>h3>i{display:inline-block;width:8px;height:8px;background:var(--source-color);border-radius:50%}.sg-source-group .sg-compare-cards{margin:12px 0 0}.sg-source-group .sg-two-cards{grid-template-columns:repeat(2,minmax(0,1fr))}.sg-source-group .sg-one-card{grid-template-columns:1fr}.sg-source-group .sg-compare-change{color:var(--source-color)}.sg-cf-time{margin-top:6px}.sg-source-group .sg-compare-card{border-top:2px solid var(--source-color)}
+@container (width <= 760px){.sg-source-group .sg-two-cards{grid-template-columns:1fr}.sg-source-group{padding-left:10px}}
+
+.sg-compare-periods{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:8px 0 24px}.sg-compare-periods strong{color:var(--ink)}.sg-compare-metric{margin:0 0 24px}.sg-compare-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;font-size:14px}.sg-compare-heading>span{font-size:12px;color:var(--accent)}.sg-compare-row{display:grid;grid-template-columns:48px minmax(35px,1fr) 65px 75px;gap:10px;align-items:center;margin:10px 0;font-size:12px}.sg-compare-track{height:12px;border-radius:6px;background:#eef1f7;overflow:hidden}.sg-compare-track i{display:block;height:100%;border-radius:6px}.sg-compare-row strong{text-align:right;font-size:16px;font-variant-numeric:tabular-nums}.sg-compare-row small{color:var(--muted);text-align:right}.sg-compare-caution,.sg-compare-intro{font-size:12px;line-height:1.7;color:var(--muted)}.sg-compare-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0}.sg-compare-card{padding:18px 14px;border:1px solid var(--line);border-radius:12px;min-width:0}.sg-compare-card>span,.sg-compare-card>strong,.sg-compare-card>b,.sg-compare-card>small{display:block}.sg-compare-card>span{font-size:12px;color:var(--muted)}.sg-compare-card>strong{font-size:29px;margin:10px 0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.sg-compare-card>b{font-size:14px;margin:0 0 10px}.sg-compare-change{color:var(--accent)}.sg-compare-card>small{color:var(--muted);font-size:11px;line-height:1.7}.sg-current-period{background:#f8f9fc;border:1px dashed #cdd6e7;border-radius:10px;padding:16px;margin-top:18px;font-size:12px}.sg-current-period p{color:var(--muted);line-height:1.6}.sg-current-values{display:flex;gap:22px;flex-wrap:wrap}.sg-current-values small{display:block;color:var(--muted);font-size:11px;margin-top:5px}.sg-history{margin:18px 0}.sg-history>summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600;padding:8px 0}.sg-history .sg-chart{max-height:280px}.sg-overview-main{grid-template-columns:minmax(0,1fr) 245px}
+@container (width <= 760px){.sg-compare-cards{grid-template-columns:1fr}.sg-compare-card>strong{font-size:28px}.sg-compare-row{grid-template-columns:38px minmax(25px,1fr) 55px;gap:8px}.sg-compare-row small{grid-column:2/4;text-align:right;margin-top:-5px}.sg-compare-periods{display:grid;gap:7px}.sg-compare-heading{align-items:flex-start;flex-wrap:wrap}.sg-overview-main{grid-template-columns:1fr}}
+
 .sg-brand-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 24px}.sg-brand-grid>.sg-field:last-child{grid-column:1/-1}.sg-token-editor{min-width:0}.sg-token-list{display:flex;flex-wrap:wrap;align-content:flex-start;gap:8px;border:1px solid var(--line);background:#fafbfe;border-radius:10px;padding:12px;min-height:76px;max-height:180px;overflow:auto}.sg-token{display:inline-flex;align-items:center;gap:3px;max-width:100%;border:1px solid #e2e7f1;background:white;border-radius:7px;padding:3px 4px 3px 8px;min-height:34px}.sg-app .sg-token input{border:0;background:transparent;border-radius:4px;padding:3px 0;height:26px;min-width:0;max-width:220px;font-size:12px;box-shadow:none}.sg-token-remove{border:0;background:transparent;border-radius:4px;cursor:pointer;color:#929db0!important;width:25px;height:26px;font-size:18px!important;flex:none}.sg-token-remove:hover{background:#fff0ed;color:#b45343!important}.sg-token-add{border:1px dashed #cbd4e6;background:transparent;color:var(--accent-ink)!important;border-radius:7px;padding:7px 11px;font-size:12px!important;cursor:pointer;min-height:34px}.sg-token-editor>.sg-note{font-size:11px;margin:8px 0 0;line-height:1.6;color:var(--muted)}.sg-brand-grid>.sg-field>label{margin-bottom:8px;font-weight:500}.sg-brand-grid textarea{min-height:72px}
 @container (width <= 700px){.sg-brand-grid{grid-template-columns:1fr;gap:16px}.sg-brand-grid>.sg-field:last-child{grid-column:auto}.sg-token-list{padding:10px;max-height:180px}.sg-app .sg-token input{max-width:190px}}
 .sg-action-layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(320px,1fr);gap:18px;align-items:start}.sg-action-layout>.sg-card{min-width:0}.sg-progress-tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:12px 0 4px}.sg-progress-tabs button{border:0;border-bottom:2px solid transparent;background:none;color:var(--ink2);padding:9px 12px;cursor:pointer;font:inherit}.sg-progress-tabs button[aria-selected=true]{border-bottom-color:var(--accent);color:var(--accent-ink);font-weight:600}.sg-task-list>.sg-todo-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:14px 0;border-bottom:1px solid var(--line2)}.sg-task-list>.sg-todo-item:last-child{border:0}.sg-task-list>.sg-todo-item .sg-muted{grid-column:1;min-width:0;overflow-wrap:anywhere}.sg-task-list>.sg-todo-item .sg-btn{grid-column:2;grid-row:1/span 2}.sg-done-item{display:flex;gap:10px;justify-content:space-between;align-items:center;padding:13px 0;border-bottom:1px solid var(--line2)}.sg-done-item>div{min-width:0}.sg-done-item b,.sg-done-item small{display:block;overflow-wrap:anywhere}.sg-done-item small{margin-top:3px}.sg-done-item .sg-btn{flex:none}.sg-activity-section{margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}.sg-activity-head{justify-content:space-between;align-items:flex-start;margin-bottom:12px}.sg-activity-head h3{font-size:14px;margin:0}.sg-activity-head p{font-size:12px;margin:3px 0 0}.sg-activity-section .sg-li{overflow-wrap:anywhere}
@@ -676,6 +861,7 @@ details.sg-dt table{margin-top:6px}
 @container (width <= 600px){.sg-app{display:flex;flex-direction:column}.sg-side{padding:8px 10px;flex:none;overflow:visible;border-right:0;border-bottom:1px solid var(--line)}.sg-brand{display:none}.sg-nav{display:flex;overflow:auto;gap:2px}.sg-nav button{white-space:nowrap;font-size:12px}.sg-main{flex:1;min-height:0;width:100%}.sg-side-foot{display:none}.sg-nav{gap:3px}.sg-nav button{padding:9px}.sg-nav button svg{display:none}.sg-main{padding:20px 14px 40px}.sg-kpi{padding:15px}.sg-kpi .sg-kpi-val{font-size:28px}.sg-step .sg-chips,.sg-field>.sg-chips{grid-template-columns:1fr}.sg-kpis{gap:10px}.sg-filters select,.sg-filters input{max-width:100%;min-width:0;flex:1 1 130px}.sg-head h1{font-size:24px}}
 @media(prefers-color-scheme:dark){.sg-app{--plane:#131b29;--side:#182231;--surface:#1b2738;--ink:#e6edf7;--ink2:#bfccdf;--muted:#98abc4;--line:#35445a;--line2:#2c3b50;--grid:#35445a;--accent:#3568d4;--primary-hover:#2652b4;--accent-ink:#a4c5ff;--accent-wash:#223a60;--hover:#26364d;--good-text:#78d8a1;color-scheme:dark}.sg-btn.primary{color:#fff}.sg-host-toolbar{background:#182231;color:#bfccdf}.sg-host-toolbar button{background:#25364c;border-color:#35445a;color:#e6edf7}.sg-drop{border-color:#49658c}.sg-bar{background:var(--line)}.sg-report-doc{background:#fff}}
 
+.sg-responsive{position:absolute;inset:0;container-type:inline-size;min-width:0;min-height:0}.sg-app button:focus-visible,.sg-app select:focus-visible,.sg-app summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.sg-board .sg-note{font-size:12px}.sg-week-item>span:first-child{min-width:0}.sg-week-item b{white-space:nowrap}.sg-week-item small{line-height:1.6}.sg-scroll{overscroll-behavior-inline:contain}
 /* Compact analytics layout, shared by desktop and hosted workbench. */
 .sg-class-label{display:inline-flex;align-items:center;gap:9px;white-space:nowrap}.sg-class-swatch{display:inline-block;width:10px;height:10px;flex:none;border-radius:3px;box-shadow:inset 0 0 0 1px #0000000c}.sg-board .sg-g11{align-items:stretch}.sg-board .sg-g11>.sg-card{height:100%;margin:0;display:flex;flex-direction:column;min-width:0}.sg-board .sg-g11>.sg-card>.sg-card-head{min-height:62px;flex:none}.sg-board .sg-g11>.sg-card>.sg-donut-wrap{flex:0}.sg-board .sg-g11>.sg-card>*{min-width:0}.sg-board .sg-g11>.sg-card>.sg-btn{align-self:flex-start}.sg-board .sg-hbars{width:100%;min-width:0}.sg-board .sg-hbar-label>span{flex:1;min-width:0}.sg-board .sg-hbar-label>b{flex:none}.sg-board .sg-kpis{align-items:stretch}.sg-board .sg-kpi{height:100%}.sg-board .sg-donut{aspect-ratio:1;flex-shrink:0}.sg-board .sg-donut-wrap{min-width:0}.sg-board .sg-donut-wrap table{width:100%}
 @container (width <= 760px){.sg-board .sg-g11>.sg-card{height:auto}.sg-board .sg-g11>.sg-card>.sg-card-head{min-height:0}.sg-class-label{gap:5px}.sg-class-swatch{width:8px;height:8px}.sg-board .sg-donut-wrap{grid-template-columns:1fr}.sg-board .sg-donut{margin:4px auto 14px}}
@@ -689,6 +875,18 @@ details.sg-dt table{margin-top:6px}
 .sg-trend-pair{display:grid;grid-template-columns:1fr 1fr;gap:20px}.sg-trend-pair h3{font-size:11px;color:var(--muted);font-weight:500;margin:0 0 10px}.sg-trend-pair .sg-chart{height:200px!important}.sg-donut-wrap{display:grid;grid-template-columns:150px minmax(0,1fr);gap:20px;align-items:center}.sg-donut{width:140px;height:140px;border-radius:50%;position:relative;display:grid;place-items:center;background:var(--donut-fill,#edf0f6)}.sg-donut:before{content:'';position:absolute;inset:18px;border-radius:50%;background:white}.sg-donut>span{z-index:1;text-align:center;font-size:11px;color:var(--muted)}.sg-donut b{display:block;color:var(--ink);font-size:27px;margin-bottom:5px;font-variant-numeric:tabular-nums}.sg-donut-wrap td{padding:8px 5px}.sg-donut-wrap th{padding:8px 5px}
 @container (width <= 1100px){.sg-board-overview{grid-template-columns:minmax(0,1fr) 210px}.sg-board .sg-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.sg-donut-wrap{grid-template-columns:1fr}.sg-donut{margin:0 auto}.sg-board .sg-main{padding:20px}}
 @container (width <= 760px){.sg-board-overview{grid-template-columns:1fr}.sg-week-list{grid-template-columns:repeat(2,minmax(0,1fr));max-height:160px}.sg-board .sg-g11{grid-template-columns:1fr}.sg-board .sg-board-filters>.sg-seg{width:100%;margin:0}.sg-board .sg-board-filters .sg-seg button{flex:1}.sg-trend-pair{grid-template-columns:1fr}.sg-trend-pair .sg-chart{height:170px!important}.sg-board .sg-board-overview .sg-chart{height:210px}.sg-donut-wrap{grid-template-columns:125px minmax(0,1fr);gap:8px}.sg-donut{width:115px;height:115px}.sg-board .sg-card{padding:17px}.sg-board .sg-main{padding:16px 12px 35px}.sg-board .sg-kpi{padding:15px;min-height:112px}.sg-board .sg-head{align-items:flex-start;flex-direction:row}.sg-board .sg-head h1{font-size:23px}.sg-board .sg-head .sg-actions{flex-wrap:wrap;justify-content:flex-end}.sg-board .sg-kpi-note{font-size:10px}}
+/* Board spacing follows the same grid in both reporting modes. */
+.sg-board .sg-board-overview{gap:16px;margin-bottom:16px;align-items:start}
+.sg-board .sg-board-overview>.sg-card,.sg-board .sg-g11>.sg-card{min-width:0;height:auto}
+.sg-board .sg-g11{gap:16px;margin-bottom:16px}
+.sg-board .sg-card{padding:16px 18px}
+.sg-board .sg-card .sg-sub{margin-bottom:12px}
+.sg-board .sg-compare-periods,.sg-board .sg-compare-metric{margin-bottom:16px}
+.sg-board .sg-week-item{padding:8px 10px}
+.sg-board .sg-week-item>span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.sg-board .sg-sect{margin:20px 0 12px}
+@container (width <= 960px){.sg-board .sg-overview-main{grid-template-columns:minmax(0,1fr)}.sg-board .sg-week-list{grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));max-height:160px}}
+@container (width <= 600px){.sg-board .sg-card{padding:14px}.sg-board .sg-g11,.sg-board .sg-board-overview{gap:12px}}
 `;
 
 // Bundled into the native ModuleLoader factory by build.mjs. Uses host React.
@@ -865,17 +1063,50 @@ function createApplication(React,logic){
    h('div',{className:'sg-bar'},h('i',{style:{width:(100*x.value/max)+'%'}})))));
  };
 
- const volumeTrend=(weeks,key)=>{
-  const W=420,H=200,L=46,R=16,T=18,B=30;
-  const values=weeks.map(w=>key==='clicks'?(w.a.seo.length?w.a.seoAgg.totals.clicks:null):(w.a.traffic.length?(w.a.seoBoard.site?.visits??w.a.seoBoard.totalChannelVisits):null));
+ const geoComparison=(weeks,selected,brand)=>{
+  const previous=selected.testPeriod?weeks[weeks.findIndex(w=>w.id===selected.id)-1]:weeks.find(w=>w.from===new Date(Date.parse(selected.from+'T00:00:00Z')-7*864e5).toISOString().slice(0,10));
+  const period=w=>w.testPeriod?w.label:w.from.slice(5)+'—'+w.to.slice(5),rate=(w,k)=>w?.total?100*w[k]/w.total:null;
+  const compared=compareGeoCohort(previous?.a?.geo||[],selected?.a?.geo||[],brand||{});
+  const paired=compared.current.total,excludedBefore=compared.excluded.previous,excludedNow=compared.excluded.current;
+  const share=(count,total)=>total?count+'/'+total+'（'+(100*count/total).toFixed(1)+'%）':'暂无样本';
+  return h('div',{className:'sg-compare'},
+   h('div',{className:'sg-compare-periods'},h('span',null,(selected.testPeriod?'上次测试 ':'上周 ')+(previous?period(previous):'暂无')+' · 全批次 '+(previous?.total||0)+' 条'),h('strong',null,(selected.testPeriod?'本次测试 ':selected.current?'本周截至目前 ':'所选周 ')+period(selected)+' · 全批次 '+selected.total+' 条')),
+   h('p',{className:'sg-compare-intro'},paired?'可比范围：相同 '+compared.platforms.length+' 个平台、相同题目，两轮各 '+paired+' 条回答。主体信号按同一规则复算。':'暂无两轮都具备的相同平台与唯一题目，不计算变化。'),
+   [['ours','仅我方信号 · 统一规则'],['cited','引用官网或官方仓库']].map(([key,label])=>{
+    const before=rate(compared.previous,key),now=rate(compared.current,key),delta=before!==null&&now!==null?now-before:null;
+    return h('section',{className:'sg-compare-metric',key},h('div',{className:'sg-compare-heading'},h('b',null,label),h('span',null,delta===null?'暂无可比较样本':(delta>=0?'+':'')+delta.toFixed(1)+' 个百分点')),
+     [[compared.previous,selected.testPeriod?'上次':'上周',before,false],[compared.current,selected.testPeriod?'本次':selected.current?'本周':'所选周',now,true]].map(([w,name,value,active])=>h('div',{className:'sg-compare-row',key:name},h('span',null,name),h('div',{className:'sg-compare-track','aria-hidden':'true'},value!==null&&h('i',{style:{width:value+'%',background:active?'var(--accent)':'#b9c4df'}})),h('strong',null,value===null?'—':value.toFixed(1)+'%'),h('small',null,w.total?w[key]+'/'+w.total+' 条':'暂无可比样本'))));
+   }),
+   paired>0&&h('p',{className:'sg-compare-caution'},'同题范围内，混合信号上次 '+compared.previous.mixed+' 条、本次 '+compared.current.mixed+' 条，另列且不计入仅我方。仅官网域名来源：上次 '+share(compared.previous.website,paired)+'，本次 '+share(compared.current.website,paired)+'。'),
+   (excludedBefore>0||excludedNow>0)&&h('p',{className:'sg-compare-caution'},'未纳入本次比较：上次 '+excludedBefore+' 条，本次 '+excludedNow+' 条；包含新增/缺少的平台或题目、空题及重复题记录，不按零值补齐。'),
+   compared.addedPlatforms.length>0&&h('div',{className:'sg-current-period'},h('b',null,'新增平台 · 本轮单列'),compared.addedPlatforms.map(p=>h('p',{key:p.name},p.name+'：'+p.total+' 条，规则仅我方 '+share(p.ours,p.total)+'，官方来源 '+share(p.cited,p.total)+'。上轮无该平台样本，不计算环比。'))),
+   compared.removedPlatforms.length>0&&h('p',{className:'sg-compare-caution'},'本轮未覆盖平台：'+compared.removedPlatforms.map(p=>p.name).join('、')+'，未参与比较。'),
+   h('details',{className:'sg-history'},h('summary',null,'查看原判定与全批次统计'),h('p',{className:'sg-compare-caution'},'以下保留证据页的原判定及全批次范围，可能混合人工与自动判定，不能直接当作同规则趋势。'),
+    h('p',{className:'sg-compare-caution'},'上次全批次：'+(previous?.total||0)+' 条；原判定仅我方 '+share(previous?.ours||0,previous?.total||0)+'；官方来源 '+share(previous?.cited||0,previous?.total||0)+'。'),
+    h('p',{className:'sg-compare-caution'},'本次全批次：'+selected.total+' 条；原判定仅我方 '+share(selected.ours,selected.total)+'；官方来源 '+share(selected.cited,selected.total)+'。')),
+   h('p',{className:'sg-compare-caution'},'主体规则复算仅用于此处比较，原判定保留。官方来源含官网及已配置的官方来源；两项均不等于正面推荐率。账号与采样日期仍有差异，不能直接归因为优化效果。'),
+   !selected.total&&empty('所选周期暂无有效样本，可在右侧选择其他测试或周。'));
+ };
+ const seoComparison=(weeks,selected,state)=>{
+ const focus=selected.current?(weeks.slice().reverse().find(w=>!w.current&&(w.a.seo.length||w.a.traffic.length))||selected):selected,num=v=>v===null?'—':v.toLocaleString('zh-CN'),pv=boardMetricComparison(weeks,focus,state,'visits','Cloudflare');
+ const providers=[['GSC','Google','#2563eb'],['Bing','Bing','#087f8c']],metrics=[['impressions','搜索曝光'],['clicks','搜索点击']].map(([key,label])=>({key,label,rows:providers.map(([provider,name,color])=>({provider,name,color,m:boardMetricComparison(weeks,focus,state,key,provider)}))}));
+ const chart=()=>{const W=650,H=285,L=48,R=18,T=32,B=58,plotH=H-T-B,groupW=(W-L-R)/2;return h('svg',{className:'sg-search-columns',viewBox:'0 0 '+W+' '+H,role:'img','aria-label':'Google和Bing曝光与点击的前后期分组柱状图，曝光与点击分区独立刻度'},metrics.map((g,gi)=>{const max=Math.max(1,...g.rows.flatMap(r=>[r.m.prior||0,(r.m.current===null?r.m.actual:r.m.current)||0])),ceiling=Math.ceil(max/Math.pow(10,Math.floor(Math.log10(max))))*Math.pow(10,Math.floor(Math.log10(max))),gx=L+gi*groupW,y=v=>T+plotH*(1-v/ceiling);return h('g',{key:g.key},[0,.5,1].map(f=>h('g',{key:f},h('line',{x1:gx,x2:gx+groupW-24,y1:y(f*ceiling),y2:y(f*ceiling),stroke:'var(--line)',strokeDasharray:'3 4'}),h('text',{x:gx-6,y:y(f*ceiling)+3,textAnchor:'end',fontSize:9,fill:'var(--muted)'},Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1}).format(f*ceiling)))),h('text',{x:gx+groupW/2-12,y:H-8,textAnchor:'middle',fontSize:12,fill:'var(--ink)'},g.label+'（独立刻度）'),g.rows.map((r,ri)=>{const cx=gx+45+ri*(groupW-48)/2,now=r.m.current===null?r.m.actual:r.m.current;return h('g',{key:r.provider},[[r.m.prior,false,-19],[now,true,5]].map(([v,active,dx])=>v===null?null:h('g',{key:String(active)},h('rect',{x:cx+dx,y:y(v),width:19,height:Math.max(v>0?1:0,plotH*v/ceiling),rx:3,fill:r.color,opacity:active?1:.28},h('title',null,r.name+' '+g.label+' '+(active?'本期':'前期')+' '+num(v))),h('text',{x:cx+dx+9.5,y:y(v)-(active?17:7),textAnchor:'middle',fontSize:9,fill:active?r.color:'var(--muted)'},num(v)))),h('text',{x:cx+3,y:H-B+18,textAnchor:'middle',fontSize:11,fill:r.color},r.name),h('text',{x:cx+3,y:H-B+34,textAnchor:'middle',fontSize:10,fill:r.color},r.m.change===null?'不可比':(r.m.change>=0?'+':'')+(100*r.m.change).toFixed(1)+'%'));}));}));};
+ return h('div',{className:'sg-seo-split'},h('section',{className:'sg-seo-search'},h('div',{className:'sg-split-heading'},h('b',null,'Google / Bing 搜索表现'),h('span',null,'浅色前期 · 深色本期')),h('p',{className:'sg-split-period'},'本期 '+focus.from.slice(5)+'—'+focus.to.slice(5)+'　对比 '+(pv.previous?pv.previous.from.slice(5)+'—'+pv.previous.to.slice(5):'暂无前期')),h('div',{className:'sg-search-scroll'},chart()),h('p',{className:'sg-matrix-foot'},'曝光与点击分区展示，刻度独立；同一指标内Google与Bing共用刻度。'),metrics.some(g=>g.rows.some(r=>r.m.days!==7))&&h('p',{className:'sg-matrix-foot'},'部分来源不足7天，按各来源共同覆盖日期比较；缺失不补零。')),
+ h('aside',{className:'sg-seo-pv'},h('span',{className:'sg-pv-label'},'Cloudflare · 官网浏览量'),h('strong',{className:'sg-pv-number'},num(pv.current===null?pv.actual:pv.current)),h('b',{className:'sg-pv-change'},pv.change===null?'暂不计算环比':(pv.change>=0?'+':'')+(100*pv.change).toFixed(1)+'%'),h('p',{className:'sg-pv-prior'},'前期 '+num(pv.prior)+' PV'),h('p',{className:'sg-split-period'},pv.days?pv.period+' vs '+pv.priorPeriod+' · 各 '+pv.days+' 天':'暂无可比日期'),h('div',{className:'sg-pv-time'},'UTC 日汇总',h('br'),'北京时间每天 08:00 切日',h('br'),pv.days?pv.utcFrom.slice(5)+' 08:00—'+pv.utcEnd.slice(5)+' 08:00':'')));
+ };
+ const volumeTrend=(weeks,key,state,provider='')=>{
+  const coverage=w=>{const c={...weeklyCoverage(w,state)};if(provider){c.searchDays=boardSourceTotals(w,state,provider).days;c.searchLabel=provider+' '+c.searchDays+'/7天';}return c;};
+  const color=provider==='GSC'?'#2563eb':provider==='Bing'?'#087f8c':key==='visits'?'#c35b17':'var(--accent)';
+  const W=420,H=220,L=46,R=28,T=18,B=48;
+  const values=weeks.map(w=>key==='clicks'?(provider?boardSourceTotals(w,state,provider).clicks:w.a.seo.length?w.a.seoAgg.totals.clicks:null):(w.a.traffic.length?(w.a.seoBoard.site?.visits??w.a.seoBoard.totalChannelVisits):null));
   if(values.every(v=>v===null))return empty('暂无可按周统计的数据');
-  const max=Math.max(...values.filter(v=>v!==null),1)*1.15,x=i=>L+i*(W-L-R)/Math.max(1,weeks.length-1),y=v=>T+(H-T-B)*(1-v/max);
-  let pen=false;const d=values.map((v,i)=>{if(v===null){pen=false;return '';}const part=(pen?'L':'M')+x(i)+','+y(v);pen=true;return part;}).join('');
-  return h('svg',{className:'sg-chart',viewBox:'0 0 '+W+' '+H,role:'img','aria-label':key==='clicks'?'每周搜索点击趋势':'每周官网访问趋势'},
+  const max=Math.ceil(Math.max(...values.filter(v=>v!==null),1)/10**Math.floor(Math.log10(Math.max(...values.filter(v=>v!==null),1))))*10**Math.floor(Math.log10(Math.max(...values.filter(v=>v!==null),1))),x=i=>L+i*(W-L-R)/Math.max(1,weeks.length-1),y=v=>T+(H-T-B)*(1-v/max);
+  const segments=values.flatMap((v,i)=>{if(i===0||v===null||values[i-1]===null)return [];const complete=j=>(key==='clicks'?coverage(weeks[j]).searchDays:coverage(weeks[j]).trafficDays)===7;return [h('line',{key:i,x1:x(i-1),y1:y(values[i-1]),x2:x(i),y2:y(v),stroke:color,strokeWidth:2.5,strokeDasharray:!weeks[i].current&&!weeks[i-1].current&&complete(i)&&complete(i-1)?undefined:'5 4'})];});
+  return h('div',{className:'sg-volume-trend'},h('p',{className:'sg-note'},'每点为周日至周六累计；保留来源统计日，本周显示已同步数据。'),h('svg',{className:'sg-chart',viewBox:'0 0 '+W+' '+H,role:'img','aria-label':key==='clicks'?'每周搜索点击趋势':'每周Cloudflare浏览量PV趋势'},
    [0,.5,1].map(f=>h('g',{key:f},h('line',{x1:L,x2:W-R,y1:y(f*max),y2:y(f*max),stroke:'var(--line)',strokeDasharray:'3 4'}),h('text',{x:L-8,y:y(f*max),textAnchor:'end',dominantBaseline:'middle',fontSize:10,fill:'var(--muted)'},Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1}).format(f*max)))),
-   h('path',{d,fill:'none',stroke:key==='clicks'?'var(--accent)':'#47a992',strokeWidth:2.5}),
-   values.map((v,i)=>v===null?null:h('circle',{key:i,cx:x(i),cy:y(v),r:4,fill:key==='clicks'?'var(--accent)':'#47a992',stroke:'white',strokeWidth:2},h('title',null,weeks[i].name+' · '+v+' 次'))),
-   weeks.map((w,i)=>i%Math.ceil(weeks.length/4)===0||i===weeks.length-1?h('text',{key:w.id,x:x(i),y:H-8,textAnchor:'middle',fontSize:10,fill:'var(--muted)'},w.from.slice(5)):null));
+   ...segments,
+   values.map((v,i)=>v===null?null:h('circle',{key:i,cx:x(i),cy:y(v),r:weeks[i].current?5:4,fill:weeks[i].current?'var(--surface)':color,stroke:color,strokeWidth:2},h('title',null,weeks[i].name+' · '+v+(key==='clicks'?' 次点击':' PV')+' · '+(key==='clicks'?coverage(weeks[i]).searchLabel:coverage(weeks[i]).trafficLabel)+(weeks[i].current?' · 本周截至目前，虚线连接':'')))),
+   weeks.map((w,i)=>i%Math.ceil(weeks.length/4)===0||i>=weeks.length-2?h('text',{key:w.id,x:x(i),y:H-27,textAnchor:'middle',fontSize:9,fill:'var(--muted)'},h('tspan',{x:x(i)},w.from.slice(5)),h('tspan',{x:x(i),dy:12},'至 '+w.to.slice(5))):null)),h('div',{className:'sg-note'},weeks.slice(-2).map(w=>{const i=weeks.indexOf(w),c=weeklyCoverage(w,state);return h('p',{key:w.id,style:{margin:'6px 0'}},(w.current?'本周截至目前':'上周')+' '+w.from.slice(5)+'—'+w.to.slice(5)+'：'+(values[i]===null?'暂无数据':values[i].toLocaleString('zh-CN')+(key==='clicks'?' 次点击':' PV'))+' · '+(key==='clicks'?c.searchLabel:c.trafficLabel));})));
  };
  const highlightText=(text,brand)=>{
   const bt=[...(brand?.aliases||[]),brand?.domain].filter(Boolean);
@@ -907,7 +1138,7 @@ function createApplication(React,logic){
     h('span',{className:'sg-kpi-note'},note||'当前范围内主体确认为我方的回答占比'));
   };
   return h('div',{className:'sg-kpis'},
-   tile('我方提及率',total?Math.round(100*aa.entity.ours/total)+'%':'—',aa.entity.ours+' / '+total,delta('ours'),true,null),
+   tile('明确我方占比',total?Math.round(100*aa.entity.ours/total)+'%':'—',aa.entity.ours+' / '+total,delta('ours'),true,null),
    tile('官方来源引用率',total?Math.round(100*aa.cited/total)+'%':'—',aa.cited+' / '+total,delta('cited'),true,null,'正式引用包含官网或配置的官方来源的回答占比'),
    tile('同名主体占比',total?Math.round(100*aa.entity.rival/total)+'%':'—',aa.entity.rival+' / '+total,delta('rival'),false,null,'名字在说我们、实际在说别人'),
    tile('待核对样本',String(pending||0),'条',null,true,null,'核对后才计入指标'));
@@ -939,31 +1170,33 @@ function createApplication(React,logic){
  // 品牌指标趋势：按批次两条线（我方提及率 / 官方来源引用率），虚线为动作记录日。
  const trendChart=(bb,activities,showTable=true)=>{
   if(!bb||!bb.length)return empty('积累多个批次的采样后展示趋势。');
-  const W=600,H=190,PL=38,PR=70,PT=18,PB=26;
+  const W=600,H=210,PL=38,PR=70,PT=18,PB=45;
   const t=bb.map(b=>({fd:b.date,d:String(b.date).slice(5),ours:b.total?100*b.ours/b.total:null,cited:b.total?100*b.cited/b.total:null,n:b.total}));
   const maxV=Math.max(5,Math.ceil(Math.max(1,...t.map(p=>Math.max(p.ours,p.cited)))/5)*5);
   const x=i=>t.length<2?PL+(W-PL-PR)/2:PL+i*(W-PL-PR)/(t.length-1);
   const y=v=>PT+(1-v/maxV)*(H-PT-PB);
   const dn=s=>{const d=Date.parse(s);return Number.isFinite(d)?d/864e5:0;};
-  const line=key=>{let pen=false;return t.map((p,i)=>{if(p[key]===null){pen=false;return '';}const c=(pen?'L':'M')+x(i).toFixed(1)+','+y(p[key]).toFixed(1);pen=true;return c;}).join('');};
+  const metricLines=(key,color)=>t.flatMap((p,i)=>i===0||p[key]===null||t[i-1][key]===null?[]:[h('line',{key:key+i,x1:x(i-1),y1:y(t[i-1][key]),x2:x(i),y2:y(p[key]),stroke:color,strokeWidth:2,strokeDasharray:bb[i].current||bb[i-1].current?'5 4':undefined})]);
   const d0=dn(t[0].fd),d1=dn(t[t.length-1].fd);
   const xm=dd=>{const v=dn(dd);if(d1===d0)return x(0);return x(0)+(v-d0)/(d1-d0)*(x(t.length-1)-x(0));};
   const markers=(activities||[]).filter(av=>av.date&&dn(av.date)>=d0-3&&dn(av.date)<=d1+3);
   return h('div',null,
-   h('svg',{className:'sg-chart',viewBox:'0 0 '+W+' '+H},
+   h('svg',{className:'sg-chart',viewBox:'0 0 '+W+' '+H,role:'img','aria-label':bb.some(b=>b.testPeriod)?'历次测试主体确认与官方引用趋势':'每周AI主体确认与官方引用趋势'},
     [0,0.25,0.5,0.75,1].map(f=>h('g',{key:f},h('line',{x1:PL,x2:W-PR,y1:y(maxV*f),y2:y(maxV*f),stroke:'var(--grid)',strokeDasharray:'3 4'}),h('text',{x:PL-6,y:y(maxV*f),fontSize:10,fill:'var(--muted)',textAnchor:'end',dominantBaseline:'middle'},Math.round(maxV*f)+'%'))),
-    h('path',{d:line('ours'),fill:'none',stroke:'var(--s-ours)',strokeWidth:2}),
-    h('path',{d:line('cited'),fill:'none',stroke:'var(--s-rival)',strokeWidth:2}),
-    t.map((p,i)=>p.n?h('g',{key:'o'+i},h('circle',{cx:x(i),cy:y(p.ours),r:3,fill:'var(--s-ours)'},h('title',null,p.fd+' · 我方提及率 '+Math.round(p.ours)+'%（'+p.n+' 条）'))):null),
-    t.map((p,i)=>p.n?h('g',{key:'c'+i},h('circle',{cx:x(i),cy:y(p.cited),r:3,fill:'var(--s-rival)'},h('title',null,p.fd+' · 官方来源引用率 '+Math.round(p.cited)+'%'))):null),
-    t.map((p,i)=>(i%Math.ceil(t.length/6)===0||i===t.length-1)?h('text',{key:'x'+i,x:x(i),y:H-8,fontSize:10,fill:'var(--muted)',textAnchor:'middle'},p.d):null),
+    ...metricLines('ours','var(--s-ours)'),
+    ...metricLines('cited','var(--s-rival)'),
+    t.map((p,i)=>p.n?h('g',{key:'o'+i},h('circle',{cx:x(i),cy:y(p.ours),r:bb[i].current?4:3,fill:bb[i].current?'var(--surface)':'var(--s-ours)',stroke:'var(--s-ours)',strokeWidth:1.5},h('title',null,p.fd+' · 我方提及率 '+Math.round(p.ours)+'%（'+p.n+' 条）'))):null),
+    t.map((p,i)=>p.n?h('g',{key:'c'+i},h('circle',{cx:x(i),cy:y(p.cited),r:bb[i].current?4:3,fill:bb[i].current?'var(--surface)':'var(--s-rival)',stroke:'var(--s-rival)',strokeWidth:1.5},h('title',null,p.fd+' · 官方来源引用率 '+Math.round(p.cited)+'%'))):null),
+    t.map((p,i)=>(i%Math.ceil(t.length/6)===0||i>=t.length-2)?h('text',{key:'x'+i,x:x(i),y:H-25,fontSize:9,fill:'var(--muted)',textAnchor:'middle'},h('tspan',{x:x(i)},p.d),!bb[i].testPeriod&&bb[i].to&&h('tspan',{x:x(i),dy:12},'至 '+bb[i].to.slice(5))):null),
     markers.map((av,i)=>{const mx=Math.max(PL,Math.min(W-PR,xm(av.date)));const ly=PT+10+(i%3)*13;
      return h('g',{key:'m'+i},h('line',{x1:mx,x2:mx,y1:PT,y2:H-PB,stroke:'var(--muted)',strokeDasharray:'4 3',strokeWidth:1},h('title',null,av.date+' · '+av.type+' · '+av.title)),h('text',{x:mx+3,y:ly,fontSize:10,fill:'var(--muted)'},String(av.type||'').slice(0,8)));})),
    h('div',{className:'sg-legend'},
     h('span',null,h('i',{style:{background:'var(--s-ours)'}}),'主体判定为我方'),
     h('span',null,h('i',{style:{background:'var(--s-rival)'}}),'引用官方来源'),
+    !bb.some(b=>b.testPeriod)&&h('span',null,'空心点＋虚线 = 本周截至目前'),
     markers.length?h('span',null,h('i',{style:{background:'var(--muted)'}}),'虚线 = 动作记录日'):null),
-   showTable&&h('details',{className:'sg-dt'},h('summary',null,'查看数据表'),h('table',null,h('thead',null,h('tr',null,['周','日期','样本','我方提及','官网引用','同名主体'].map(x=>h('th',{key:x},x)))),h('tbody',null,bb.map(b=>h('tr',{key:b.id},[b.name,b.date,b.total,(b.total?Math.round(100*b.ours/b.total):0)+'%',(b.total?Math.round(100*b.cited/b.total):0)+'%',(b.total?Math.round(100*b.rival/b.total):0)+'%'].map((v,j)=>h('td',{key:j},v))))))));
+   h('p',{className:'sg-note'},bb.slice(-2).map(b=>(b.testPeriod?'测试':b.current?'本周截至目前':'上一周期')+' '+(b.name||b.date)+'：'+b.total+' 条有效样本，我方 '+(b.total?(100*b.ours/b.total).toFixed(1):'—')+'%，官方引用 '+(b.total?(100*b.cited/b.total).toFixed(1):'—')+'%').join('；')),
+   showTable&&h('details',{className:'sg-dt'},h('summary',null,'查看数据表'),h('table',null,h('thead',null,h('tr',null,[bb.some(b=>b.testPeriod)?'测试':'周','日期','样本','我方提及','官网引用','同名主体'].map(x=>h('th',{key:x},x)))),h('tbody',null,bb.map(b=>h('tr',{key:b.id},[b.name,b.date,b.total,(b.total?Math.round(100*b.ours/b.total):0)+'%',(b.total?Math.round(100*b.cited/b.total):0)+'%',(b.total?Math.round(100*b.rival/b.total):0)+'%'].map((v,j)=>h('td',{key:j},v))))))));
  };
  // 证据页逐条卡片：高亮品牌词/竞品词，引用命中动作记录标绿，底部四键改主体。
  function RecCard({r,brand,activities,busy,onJudge,onVerify,onShot,img}){
@@ -991,8 +1224,31 @@ function createApplication(React,logic){
    (r.entitySignals||[]).length?h('p',{className:'sg-note'},'判定依据：'+r.entitySignals.join('；')+(r.entitySource==='manual'?'（人工）':r.entitySource==='auto'?'（规则自动）':r.entitySource==='auto-llm'?'（AI 自动）':'（规则自动·未固化）')):null,
    img&&h('img',{src:img,alt:'采样截图',style:{maxWidth:'100%',borderRadius:'8px',marginTop:'8px'}}));
  }
+
+ function DemandSignals({state,busy,onSync}){
+  const g=state.searchDemand?.googleTrends,b=state.searchDemand?.bing,items=state.socialItems||[],keys=['dsh','dsh desktop','deepseek desktop','dsh deepseek'];
+  const num=v=>Number.isFinite(Number(v))&&v!==null?Number(v).toLocaleString('zh-CN'):'—';
+  const date=(v,full=false)=>{if(!v)return '尚未更新';const d=new Date(v);return Number.isNaN(d.getTime())?String(v):new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',...(full?{hour:'2-digit',minute:'2-digit',hour12:false}:{})}).format(d);};
+  const delta=(v,suffix='')=>h('span',{className:'sg-demand-delta '+(v>0?'up':v<0?'down':'flat')},v===null?'—':(v>0?'+':'')+v.toFixed(2)+suffix);
+  const header=(tag,title,sub,extra)=>h('div',{className:'sg-demand-head'},h('div',null,h('span',{className:'sg-demand-eyebrow'},tag),h('h3',null,title),h('p',null,sub)),extra);
+  const note=(text)=>h('details',{className:'sg-demand-note'},h('summary',null,'数据口径'),h('p',null,text));
+  const trendRows=(g?.rows||[]).slice().sort((a,c)=>a.date.localeCompare(c.date)),latestTrend=trendRows.at(-1),previousTrend=trendRows.at(-2);
+  const trendValue=(row,key)=>row&&row[key]!==null&&row[key]!==undefined&&row[key]!==''&&Number.isFinite(Number(row[key]))?Number(row[key]):null;
+  const avg=key=>{const values=trendRows.map(r=>trendValue(r,key)).filter(v=>v!==null);return values.length?values.reduce((n,v)=>n+v,0)/values.length:null;};
+  const spark=key=>h('svg',{className:'sg-demand-spark',viewBox:'0 0 120 30',role:'img','aria-label':key+'逐日相对热度，纵轴0至100'},h('polyline',{points:trendRows.map((r,j)=>(j*120/Math.max(1,trendRows.length-1))+','+(28-Number(r[key]||0)*.26)).join(' '),fill:'none',stroke:'#5178e8',strokeWidth:1.8,strokeLinejoin:'round',strokeLinecap:'round'}));
+  const socialItem=x=>h('article',{key:x.url,className:'sg-signal-story'},h('div',{className:'sg-signal-story-meta'},h('span',{className:'sg-signal-badge'},({bilibili:'B站',wechat:'公众号',xiaohongshu:'小红书',douyin:'抖音',x:'X'})[x.platform]||x.platform),h('span',null,x.author||'作者未注明'),h('time',{dateTime:x.publishedAt},date(x.publishedAt))),h('a',{href:x.url,target:'_blank',rel:'noopener noreferrer',className:'sg-signal-title'},x.title,h('span',{'aria-hidden':true},' ↗')),x.reason&&h('p',{className:'sg-signal-reason',title:x.reason},x.reason),x.metrics&&h('details',{className:'sg-signal-metrics'},h('summary',null,'查看互动数据'),h('p',null,x.metrics)));
+  return h('section',{className:'sg-demand-section','aria-label':'搜索需求与社媒热点'},h('div',{className:'sg-demand-section-title'},h('div',null,h('h2',null,'需求与内容线索'),h('p',null,'看看大家在搜什么、讨论什么')),h('span',{className:'sg-demand-caption'},'搜索热度与官网流量分开统计')),
+   h('div',{className:'sg-demand-layout'},h('div',{className:'sg-demand-search'},
+    h('section',{className:'sg-demand-card'},header('GOOGLE TRENDS','关键词热度','全球 · 相对热度指数'),g?(()=>{const weekly=g.granularity==='week'||trendRows.length>1&&Date.parse(trendRows[1].date)-Date.parse(trendRows[0].date)===7*864e5;const complete=weekly?trendRows.filter(r=>Date.parse(r.date+'T00:00:00Z')+7*864e5<=Date.parse(shanghaiDay(new Date())+'T00:00:00Z')):trendRows.slice(0,-1);const cur=complete.at(-1),prev=complete.at(-2);return h(React.Fragment,null,h('div',{className:'sg-demand-table sg-demand-bing'},h('div',{className:'sg-demand-row sg-demand-table-head'},h('span',null,'关键词 / 周期'),h('span',null,'本期指数'),h('span',null,'前期指数'),h('span',null,'变化')),keys.filter(k=>(g.keywords||[]).includes(k)).map(k=>{const c=trendValue(cur,k),p=trendValue(prev,k);return h('div',{className:'sg-demand-row',key:k},h('div',{className:'sg-demand-key'},h('strong',null,k),h('small',null,(cur?.date||'—')+' vs '+(prev?.date||'—'))),h('span',null,num(c)),h('span',null,num(p)),delta(c!==null&&p>0?(c/p-1)*100:null,'%'));})),h('div',{className:'sg-demand-footer'},trendRows.length+' 条'+(weekly?'周':'日')+'记录 · 比较最近两个完整周期 · 导入于 '+date(g.importedAt,true)),note('同一导出窗口内0–100相对指数，不代表搜索量。周记录以起始日期标记；排除尚未结束的一周。变化为同一窗口内两个完整周期的指数变化，前值为0不计算百分比。各次导出独立归一化，不跨窗口直接比较。'));})():h('p',{className:'sg-demand-empty'},'暂无热度数据')),
+    h('section',{className:'sg-demand-card'},header('BING','关键词需求','平台原始曝光记录',h('button',{type:'button',onClick:onSync,disabled:busy,className:'sg-demand-refresh'},busy?'更新中…':'更新数据')),b?h(React.Fragment,null,h('div',{className:'sg-demand-table sg-demand-bing'},h('div',{className:'sg-demand-row sg-demand-table-head'},h('span',null,'关键词 / 日期'),h('span',null,'本次曝光'),h('span',null,'上次曝光'),h('span',null,'变化')),keys.map(k=>{const x=(b.series||[]).find(v=>v.keyword.toLowerCase()===k)||{keyword:k,rows:[]},rr=x.rows.slice().sort((a,c)=>a.date.localeCompare(c.date)),cur=rr.at(-1),prev=rr.at(-2);return h('div',{className:'sg-demand-row',key:k},h('div',{className:'sg-demand-key'},h('strong',{title:k},k),h('small',null,cur?.date||'暂无记录')),h('span',null,num(cur?.impressions)),h('span',null,num(prev?.impressions)),delta(prev&&Number(prev.impressions)>0&&cur?(Number(cur.impressions)/Number(prev.impressions)-1)*100:null,'%'));})),h('div',{className:'sg-demand-footer'},h('span',null,'更新于 '+date(b.fetchedAt,true)+' · 北京时间')),note('平台需求记录，不是搜索人数。按原始记录日期展示；周起止和统计时区尚未确认，不与官网曝光直接计算份额。变化为相邻两条原始记录的曝光变化。')):h('p',{className:'sg-demand-empty'},'尚未同步，点击“更新数据”获取关键词需求'))),
+    h('section',{className:'sg-demand-card sg-demand-social'},header('SOCIAL LISTENING','社媒热点','值得跟进的内容与话题',h('span',{className:'sg-demand-count'},items.length+' 条')),h('p',{className:'sg-demand-social-date'},'更新于 '+date(state.socialUpdatedAt,true)+' · 北京时间'),items.length?h('div',{className:'sg-signal-feed'},items.slice(0,5).map(socialItem),items.length>5&&h('details',{className:'sg-signal-more'},h('summary',null,'查看其余 '+(items.length-5)+' 条内容'),items.slice(5).map(socialItem))):h('p',{className:'sg-demand-empty'},'暂无社媒结果；缺少数据不代表没有相关内容。'))));
+ }
+
  function App({runtime,onClose}){
   const [state,setState]=useState(null),[view,setView]=useState('board'),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
+  const [collectionFeedback,setCollectionFeedback]=useState('');
+  const [bingDetailKeyword,setBingDetailKeyword]=useState(''),[bingDetailDate,setBingDetailDate]=useState(''),[bingDetailStatus,setBingDetailStatus]=useState('idle'),[bingDetailError,setBingDetailError]=useState('');
+  const bingDialogRef=useRef(null),bingRequest=useRef(0),bingTrigger=useRef(null);
   const [seoCatalog,setSeoCatalog]=useState(null),[seoScope,setSeoScope]=useState(null),[seoDocument,setSeoDocument]=useState(null),[seoQuestion,setSeoQuestion]=useState('');
   const [seoOptions,setSeoOptions]=useState(()=>({site:'',sources:[],from:new Date(Date.now()-27*864e5).toISOString().slice(0,10),to:new Date().toISOString().slice(0,10),coverage:'common',compare:'none',topic:'overall',includeUnknownSite:false}));
   const seoScopeVersion=useRef(0),seoInitialized=useRef(false);
@@ -1007,6 +1263,8 @@ function createApplication(React,logic){
   const [evEntity,setEvEntity]=useState(''),[evQuery,setEvQuery]=useState('');
   const [evPage,setEvPage]=useState(1),[evKind,setEvKind]=useState(''),[rankLimit,setRankLimit]=useState(10);
   const mainRef=useRef(null),initialView=useRef(false);
+  useEffect(()=>{const dialog=bingDialogRef.current;if(!bingDetailKeyword||!dialog)return;if(!dialog.open){if(dialog.showModal)dialog.showModal();else dialog.setAttribute('open','');}return()=>{if(dialog.open)dialog.close?.();bingTrigger.current?.focus?.();};},[bingDetailKeyword]);
+
   const [brandFeedback,setBrandFeedback]=useState(null),[extensionFeedback,setExtensionFeedback]=useState(''),[extensionBusy,setExtensionBusy]=useState(false),[showExtension,setShowExtension]=useState(false);
   const [actionFilter,setActionFilter]=useState('pending');
   const setupBrandRef=useRef(null),setupBrowserRef=useRef(null),extensionResultRef=useRef(null);
@@ -1014,7 +1272,7 @@ function createApplication(React,logic){
   const scrollSetup=ref=>ref.current?.scrollIntoView({behavior:'smooth',block:'start'});
   useEffect(()=>{mainRef.current?.scrollTo({top:0});},[view]);
   const [boardRange,setBoardRange]=useState('30'),[boardPlatform,setBoardPlatform]=useState(''),[boardGroup,setBoardGroup]=useState('');
-  const [boardMode,setBoardMode]=useState('geo'),[boardWeeks,setBoardWeeks]=useState('8'),[selectedWeek,setSelectedWeek]=useState(''),[keywordScope,setKeywordScope]=useState('latest'),[keywordSource,setKeywordSource]=useState('GSC'),[keywordSort,setKeywordSort]=useState('clicks'),[keywordFilter,setKeywordFilter]=useState('all'),[keywordLimit,setKeywordLimit]=useState(30),[newBrandName,setNewBrandName]=useState('');
+  const [boardMode,setBoardMode]=useState('geo'),[boardWeeks,setBoardWeeks]=useState('8'),[selectedWeek,setSelectedWeek]=useState(''),[keywordSource,setKeywordSource]=useState('GSC'),[keywordSort,setKeywordSort]=useState('clicks'),[keywordLimit,setKeywordLimit]=useState(30),[keywordMode,setKeywordMode]=useState('report'),[pageLimit,setPageLimit]=useState(20),[newBrandName,setNewBrandName]=useState('');
   const [actOpen,setActOpen]=useState(false),[actDraft,setActDraft]=useState({type:'帖子',channel:'',url:'',title:'',note:'',actionKey:''});
   const [showDemand,setShowDemand]=useState(false),[reuseId,setReuseId]=useState('');const reuseInit=useRef(false);
   useEffect(()=>{setReportPreview('');},[JSON.stringify(filter),JSON.stringify(selBatches)]);
@@ -1025,7 +1283,7 @@ function createApplication(React,logic){
   useEffect(()=>{setBrandFeedback(f=>f?.status==='success'&&JSON.stringify(brand)!==JSON.stringify(state?.brand)?null:f);},[brand,state?.brand]);
   const appliedQuestion=useRef(readDraft().appliedQuestion||'');
   useEffect(()=>{try{localStorage.setItem('dsh.seo-geo.draft',JSON.stringify({demand,question,recDraft,browserChoice,appliedQuestion:appliedQuestion.current}));}catch{setMessage('无法保存草稿，请检查浏览器存储空间');}},[demand,question,recDraft,browserChoice]);
-  useEffect(()=>{const j=state?.questionJob;if(!j)return;setQJob({...j,done:j.status!=='running'});if(j.status==='completed'&&j.id!==appliedQuestion.current){appliedQuestion.current=j.id;const qs=String(j.text||'').split(/\r?\n/).map(x=>x.trim().replace(/^[-*•]|^\d+[.、)）]/,'').trim()).filter(x=>x.length>=6&&x.length<=120).slice(0,30);setRecDraft(qs.join('\n'));setMessage('后台已生成推荐问题，可编辑后加入采集问题集。');}if(['failed','interrupted'].includes(j.status))setMessage(j.error);},[state?.questionJob?.id,state?.questionJob?.status]);
+  useEffect(()=>{const j=state?.questionJob;if(!j)return;setQJob({...j,done:j.status!=='running'});if(j.status==='completed'&&j.id!==appliedQuestion.current){appliedQuestion.current=j.id;const qs=String(j.text||'').split(/\r?\n/).map(x=>x.trim().replace(/^[-*•]|^\d+[.、)）]/,'').trim()).filter(x=>x.length>=6&&x.length<=120);setRecDraft(qs.join('\n'));setMessage('后台已生成推荐问题，可编辑后加入采集问题集。');}if(['failed','interrupted'].includes(j.status))setMessage(j.error);},[state?.questionJob?.id,state?.questionJob?.status]);
   const analysisAbort=useRef(null),lock=useRef(false),mounted=useRef(true);
   // 订阅模块级的报告生成任务：收起/重开面板后仍能看到进行中的任务与上次结果。
   const [job,setJobLocal]=useState(reportJob.current);
@@ -1035,7 +1293,7 @@ function createApplication(React,logic){
   useEffect(()=>{try{localStorage.setItem('dsh-seo-geo-execution-model',modelKey);}catch{}},[modelKey]);
   useEffect(()=>{if(runtime)call('configure-session',{catalog:true}).then(setCatalog).catch(e=>setMessage(e.message));},[]);
   const executionSettings=()=>field('执行模型',select(modelKey,setModelKey,[['',catalog?.default?`DSH 默认：${catalog.default.provider} / ${catalog.default.model}`:'使用 DSH 当前模型'],...(catalog?.groups||[]).flatMap(g=>g.models.map(m=>[JSON.stringify({provider:g.id,model:m.id}),`${g.name} / ${m.name}`]))],'执行模型'));
-  const refresh=async()=>{const s=await call('state');s.records=(s.records||[]).map(normalizeSearchRecord);if(mounted.current){if(requestBrand&&requestBrand!==s.activeBrandId){setBrand(s.brand);setFilter({});setLastEvidence([]);setPreviews([]);setImages({});setSelBatches([]);setOpenHist(null);setReportPreview('');setSeoDocument(null);setSeoCatalog(null);setSeoScope(null);setBoardPlatform('');setBoardGroup('');setSelectedWeek('');setBrandFeedback(null);setCredForm({bingApiKey:'',bingSiteUrl:'',cfToken:'',cfZoneId:'',gscJson:'',gscSiteUrl:''});setQuestion('');setPaste('');setProgress(null);}requestBrand=s.activeBrandId||'';setState(s);setBrand(b=>b||s.brand);if(!initialView.current){initialView.current=true;if(!s.brand?.name&&!s.records.length&&!s.tasks.length)setView('settings');}}return s;};
+  const refresh=async()=>{const s=await call('state');s.records=(s.records||[]).map(normalizeSearchRecord);if(mounted.current){if(requestBrand&&requestBrand!==s.activeBrandId){setBrand(s.brand);setFilter({});setLastEvidence([]);setPreviews([]);setImages({});setSelBatches([]);setOpenHist(null);setReportPreview('');setSeoDocument(null);setSeoCatalog(null);setSeoScope(null);setBoardPlatform('');setBoardGroup('');setSelectedWeek('');setBingDetailKeyword('');setBingDetailDate('');setBrandFeedback(null);setCredForm({bingApiKey:'',bingSiteUrl:'',cfToken:'',cfZoneId:'',gscJson:'',gscSiteUrl:''});setQuestion('');setPaste('');setProgress(null);}requestBrand=s.activeBrandId||'';setState(s);setBrand(b=>b||s.brand);if(!initialView.current){initialView.current=true;if(!s.brand?.name&&!s.records.length&&!s.tasks.length)setView('settings');}}return s;};
   useEffect(()=>{mounted.current=true;refresh().catch(e=>setMessage(e.message));return()=>{mounted.current=false;};},[]);
   useEffect(()=>{const timer=setInterval(()=>{if(mounted.current)refresh().catch(()=>{});},5000);return()=>clearInterval(timer);},[]);
   useEffect(()=>{if(!runtime)return;call('chrome-connection').then(setChromeInfo).catch(()=>{});},[runtime]);
@@ -1067,12 +1325,13 @@ function createApplication(React,logic){
   const editPreview=(id,patch)=>setPreviews(ps=>ps.map(x=>x.id===id?{...x,...patch}:x));
   const lastSyncText=src=>{const items=(state?.syncs||[]).filter(x=>String(x.source).includes(src));const s=items[items.length-1];return s?('上次 '+String(s.at).slice(0,16).replace('T',' ')+' · 新增 '+s.count+' 条'):'还没有同步过';};
   const lastSync=src=>h('p',{className:'sg-muted'},lastSyncText(src));
-  const testPlatform=p=>perform(async()=>{setMessage('正在向 '+p.name+' 发送一道自检题（约 1 分钟）…');const r=await call('platform-test',{id:p.id});await refresh();setMessage(r.ok?p.name+' 自检通过，已可采集。':p.name+' 自检未通过：'+(r.error||'未取得有效回答'));});
+  const testPlatform=p=>perform(async()=>{setMessage('正在向 '+p.name+' 发送一道自检题（约 1 分钟）…');const r=await call('platform-test',{id:p.id});await refresh();setMessage(r.ok?p.name+' 自检通过，已可采集。':p.name+' 自检未通过：'+(r.detail||r.error||'未取得有效回答'));});
   const openPlatform=p=>perform(async()=>{await call('browser',{id:p.id});setMessage('已在采集浏览器中打开 '+p.name+'，请在浏览器里完成登录后回到这里点「自检」。');});
   const testAll=()=>perform(async()=>{const list=state.platforms.filter(p=>p.enabled);for(const p of list){try{await call('platform-test',{id:p.id});}catch(e){setMessage(p.name+' 自检中断：'+e.message);break;}}await refresh();setMessage('平台自检完成。');});
-  const startQueue=id=>perform(async()=>{await call('batch-start',{id});await refresh();setMessage('批次已开始采集，进度见下方任务表。');});
+  const requireCollectionConnection=async()=>{setCollectionFeedback('正在检查采集浏览器连接…');const info=await call('chrome-connection');setChromeInfo(info);if(!info.connected)throw Error('采集未启动：浏览器扩展未连接。请到「设置 → 浏览器与扩展」重新配对。当前自动采集使用 Chrome，侧边浏览器不能替代此连接。');};
+  const startQueue=id=>perform(async()=>{try{await requireCollectionConnection();await call('batch-start',{id});await refresh();setCollectionFeedback('已开始采集，进度会在任务表中更新。');setMessage('批次已开始采集，进度见下方任务表。');}catch(e){setCollectionFeedback(e.message);throw e;}});
   const stop=batchId=>perform(async()=>{await call('batch-stop',{id:batchId});setMessage('已请求停止此采集任务；正在执行的页面会完成当前步骤后停止。');});
-  const parseQuestions=text=>{const cleaned=String(text||'').replace(/```(?:markdown|text)?/gi,'').replace(/```/g,'');const lines=cleaned.split(/\r?\n/).map(x=>x.trim().replace(/^[-*•]\s*/,'').replace(/^\d+[.、)）]\s*/,'').replace(/^问题[:：]\s*/,'').trim());return [...new Set(lines.filter(x=>x.length>=6&&x.length<=90&&!/^(好的|可以|建议|以下|以上|说明|备注|当然)/.test(x)))].slice(0,12);};
+  const parseQuestions=text=>{const cleaned=String(text||'').replace(/```(?:markdown|text)?/gi,'').replace(/```/g,'');const lines=cleaned.split(/\r?\n/).map(x=>x.trim().replace(/^[-*•]\s*/,'').replace(/^\d+[.、)）]\s*/,'').replace(/^问题[:：]\s*/,'').trim());return [...new Set(lines.filter(x=>x.length>=6&&x.length<=90&&!/^(好的|可以|建议|以下|以上|说明|备注|当然)/.test(x)))];};
   const buildQuestionPrompt=(summary,note='')=>`你是国内 GEO 意图问句策划。根据需求单生成或修订中文搜索/AI 问句，用于监测“优化对象”在 AI 平台回答中的可见性。要求：每行一个问题；不要编号、不要解释；覆盖品牌认知、品类推荐、场景需求、竞品对比、信任/实力、安装/使用六类；问题要自然、可被普通用户输入；至少 2 个问题不带品牌名，模拟真实场景需求；竞品只作为比较对象，不把竞品写成我方；不编造数据。\n${summary}\n${note?'用户调整要求：'+note+'\n':''}只输出问题列表。`;
   const setDemandField=(k,v)=>setDemand(d=>({...d,[k]:v}));
   const demandSummary=()=>['国内 GEO 需求单','1 公司名称：'+demand.company,'2 优化对象：'+demand.target,'3 优化平台：'+demand.platforms,'4 优化周期：'+demand.cycle,'5 预计执行时间：'+demand.startDate,'6 效果指标：'+demand.effect,'7 竞品：'+demand.competitors,'8 意图问句/核心词：'+demand.intent,'9 企业实力：'+demand.strength].join('\n');
@@ -1192,7 +1451,8 @@ function createApplication(React,logic){
   const applyReuse=(id,silent)=>{setReuseId(id);const b=(state?.batches||[]).find(x=>x.id===id);if(!b)return;setQuestion((b.questions||[]).join('\n'));setChosen([...(b.platformIds||[])]);setGroup(b.group||'未分类');setMode(b.mode||'联网搜索');setRepeat(String(b.repeat||1));if(!silent)setMessage('已把批次「'+String(b.name).slice(0,30)+'」的问句与平台填回表单。');};
   useEffect(()=>{if(!state||reuseInit.current)return;reuseInit.current=true;const b=(state.batches||[]).at(-1);if(b&&!question.trim())applyReuse(b.id,true);},[state?.batches?.length]);
   const startCollect=()=>perform(async()=>{
-   const questions=question.split(/\r?\n/).map(x=>x.trim()).filter(Boolean).slice(0,30);
+   try{await requireCollectionConnection();}catch(e){setCollectionFeedback(e.message);throw e;}
+   const questions=question.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
    if(!questions.length)throw Error('请先填写问题集');
    const ids=chosen.filter(id=>{const p=state.platforms.find(p=>p.id===id);return p&&p.enabled;});
    if(!ids.length)throw Error('请先勾选平台');
@@ -1214,10 +1474,22 @@ function createApplication(React,logic){
   const failedTasks=state.tasks.filter(t=>['failed','blocked'].includes(t.status));
   const loginTasks=state.tasks.filter(t=>t.status==='needs_login');
   const loginPlatforms=[...new Set(loginTasks.map(t=>t.platformName))];
-  const badge=pendingRecords.length+failedTasks.length+loginPlatforms.length;
-  const batches=(state.batches||[]).map(b=>{const items=state.tasks.filter(t=>t.batchId===b.id),count=status=>items.filter(t=>status.includes(t.status)).length;const taskIds=new Set(items.map(t=>t.id)),recs=state.records.filter(r=>!r.invalidatedAt&&taskIds.has(r.taskId));return {...b,items,total:items.length,done:count(['completed','needs_review']),failed:count(['failed','blocked','needs_login']),queued:count(['queued']),running:count(['running']),recordIds:recs.map(r=>r.id),pendingIds:recs.filter(r=>!r.eligible).map(r=>r.id)};});
+  const cancelledBatches=new Set(Object.values(state.actionStates||{}).map(x=>x.cancelledRetestBatchId).filter(Boolean));
+  const runningBatches=new Set(state.tasks.filter(t=>t.status==='running').map(t=>t.batchId));
+  const queued=state.tasks.filter(t=>t.status==='queued'&&!runningBatches.has(t.batchId)&&!cancelledBatches.has(t.batchId)).length;
+  const badge=[pendingRecords.length,failedTasks.length,loginPlatforms.length,queued].filter(count=>count>0).length;
+  const batches=(state.batches||[]).filter(b=>!b.deletedAt).map(b=>{const items=state.tasks.filter(t=>t.batchId===b.id),count=status=>items.filter(t=>status.includes(t.status)).length;const taskIds=new Set(items.map(t=>t.id)),recs=state.records.filter(r=>!r.invalidatedAt&&taskIds.has(r.taskId));return {...b,items,total:items.length,done:count(['completed','needs_review']),failed:count(['failed','blocked','needs_login']),queued:count(['queued']),running:count(['running']),recordIds:recs.map(r=>r.id),pendingIds:recs.filter(r=>!r.eligible).map(r=>r.id)};});
   const reportPlan=reportActionPlan(state);
-  const actItems=reportPlan.report?reportPlan.actions.map(x=>({...x,src:x.sourceKind})):state.records.length?[...(aAll.actions||[]).map(x=>({...x,src:x.key==='high-impr-low-ctr'?'SEO':'GEO'})),...(aAll.seoActions||[]).map(x=>({...x,src:'SEO'}))].sort((p,q)=>((q.ids||[]).length)-((p.ids||[]).length)):[];
+  const reportItems=reportPlan.report?reportPlan.actions.map(x=>({...x,src:x.sourceKind})):state.records.length?[...(aAll.actions||[]).map(x=>({...x,src:x.key==='high-impr-low-ctr'?'SEO':'GEO'})),...(aAll.seoActions||[]).map(x=>({...x,src:'SEO'}))].sort((p,q)=>((q.ids||[]).length)-((p.ids||[]).length)):[];
+  const websitePlan=/^(www\.)?dshdesktop\.com\/?$/i.test(String(state.brand?.domain||'').replace(/^https?:\/\//,''));
+  const websiteActions=[
+   {key:'website-20261020-faq',priority:'P0',title:'修正 FAQ 里“教程正在整理”的旧说明',do:'修改 FAQ 的下载与入门回答，改为“教程已上线”，直接链接安装与配置教程；同步检查英文回答。',detail:'10 月 20 日线上核查：教程目录已有 12 篇，但 FAQ 仍说教程正在整理。页面：https://dshdesktop.com/faq/',retest:'打开中英文 FAQ，确认旧说明已替换，教程入口能打开。'},
+   {key:'website-20261020-attribution',priority:'P0',title:'找出把我们认成其他团队的来源，逐条纠错',do:'在证据页筛选“混淆 / 其他主体”，打开 AI 引用的原文。只处理把我们的官网、截图或功能错归给其他团队的内容，整理链接、错误句子和正确说明，再联系作者。',detail:'最新报告仍有主体混淆。正确身份为 DSH Desktop by Dataelem，官网 dshdesktop.com，仓库 dataelement/dsh-desktop。文章若本来介绍另一款同名产品，不应要求改成我们。',retest:'用同一批问题复测，分别记录正确识别、混淆和无法确认的数量；提到名称不算认对。'},
+   {key:'website-20261020-channels',priority:'P1',title:'核对官方账号和产品收录页的介绍',do:'整理我们能维护的视频简介、官方账号和产品收录页，统一产品署名、开发团队、官网和仓库链接；已有正确说明的保持不动。',detail:'官网和 GitHub README 已写明 Dataelem；外部渠道是否一致仍需逐个核对。',retest:'保留检查清单与修改链接，确认各处都能对应到同一个产品。'},
+   {key:'website-20261020-examples',priority:'P1',title:'给现有教程补上可下载的示例和成品',do:'优先补表格与 PPT 两篇：提供可公开的输入文件、操作要求和输出成品，模拟数据明确标注。沿用现有教程，不重复写相似文章。',detail:'表格教程已有提示词和小样本答案；PPT 案例已有步骤与视频。本轮建议补齐可下载、可复现的文件。',retest:'让一位未参与制作的同事照教程完成任务，确认文件可下载、步骤能跟上、结果可核对。'},
+   {key:'website-20261020-crawl',priority:'P1',title:'在 Google 和 Bing 后台检查重点页面能否读取',do:'检查首页、关于页、FAQ 和重点教程的抓取与收录情况；若被拦截，再结合 Cloudflare 规则和请求日志定位。保存检查时间与结果。',detail:'普通程序访问收到 403，但网页读取工具能读到内容；这不能证明搜索引擎被拦，也不能证明新页面已收录。',retest:'分别记录 Google / Bing 的抓取结果和收录状态，有失败再针对原因修复。'}
+  ].map(x=>({...x,src:'官网核查',sourceKind:'SEO',ids:[]}));
+  const actItems=websitePlan?websiteActions:reportItems;
   const statusOf=x=>{const st=(state.actionStates||{})[x.key];if(!st)return 'todo';if(st.status==='retest'){const items=state.tasks.filter(t=>t.batchId===st.retestBatchId);if(items.some(t=>['queued','running'].includes(t.status)))return 'retest';return items.length&&items.every(t=>t.status==='completed')?'retest-done':'retest-attention';}return st.status;};
   const retestEffect=st=>{if(!st||!st.retestBatchId)return null;const base=analyse(state,{cbatch:st.baseBatchId}),re=analyse(state,{cbatch:st.retestBatchId});if(!base.geo.length||!re.geo.length)return null;return {before:Math.round(100*base.entity.ours/base.geo.length),after:Math.round(100*re.entity.ours/re.geo.length),date:(byBatch.find(b=>b.id===st.retestBatchId)||{}).date||''};};
   const markDone=x=>perform(()=>act({type:'action.status',key:x.key,status:'done'}));
@@ -1248,9 +1520,6 @@ function createApplication(React,logic){
    if(pendingRecords.length)todoItems.push(h('span',{className:'sg-todo-item',key:'p'},h('b',null,'待核对 '+pendingRecords.length+' 条'),button('去核对',()=>{setEvEntity('pending');setFilter({});setLastEvidence([]);setAnalysisTab('records');go('evidence');},false,busy,'sm')));
    if(failedTasks.length){const byPlat={};failedTasks.forEach(t=>byPlat[t.platformName]=(byPlat[t.platformName]||0)+1);todoItems.push(h('span',{className:'sg-todo-item',key:'f'},h('b',null,'采集失败 '+failedTasks.length+' 条'),h('span',{className:'sg-muted'},Object.entries(byPlat).map(([k,v])=>k+' '+v).join(' · ')),button('去处理',()=>go('collect'),false,busy,'sm')));}
    if(loginPlatforms.length)todoItems.push(h('span',{className:'sg-todo-item',key:'l'},h('b',null,'需要登录'),h('span',{className:'sg-muted'},loginPlatforms.join('、')),button('去连接',()=>go('collect'),false,busy,'sm')));
-   const cancelledBatches=new Set(Object.values(state.actionStates||{}).map(x=>x.cancelledRetestBatchId).filter(Boolean));
-   const runningBatches=new Set(state.tasks.filter(t=>t.status==='running').map(t=>t.batchId));
-   const queued=state.tasks.filter(t=>t.status==='queued'&&!runningBatches.has(t.batchId)&&!cancelledBatches.has(t.batchId)).length;
    if(queued)todoItems.push(h('span',{className:'sg-todo-item',key:'queue'},h('b',null,'采集等待启动 '+queued+' 条'),button('查看采集任务',()=>go('collect'),false,busy,'sm')));
    const completed=x=>['done','retest-done'].includes(statusOf(x));
    const actionRow=(x,done)=>{
@@ -1264,7 +1533,7 @@ function createApplication(React,logic){
       h('details',{className:'sg-dt sg-action-reason'},h('summary',null,'查看依据'),h('p',null,x.detail),x.sourceReportId?h('p',null,'数据范围：',x.sourceCount+' 条记录 · '+x.sourceRange):null),
       x.do?h('p',null,h('b',{className:'sg-ink2'},'做法：'),x.do):null,
       x.retest?h('p',null,h('b',{className:'sg-ink2'},'复测目标：'),x.retest):null,
-      eff?h('div',{className:'sg-effect'},h('span',null,h('small',{className:'sg-muted'},'行动前'),h('b',null,eff.before+'%')),h('span',{className:'sg-arrow'},'→ 我方提及率 →'),h('span',null,h('small',{className:'sg-muted'},'复测'+(eff.date?'（'+String(eff.date).slice(5)+'）':'')),h('b',{className:'sg-ok'},eff.after+'%'))):null,
+      eff?h('div',{className:'sg-effect'},h('span',null,h('small',{className:'sg-muted'},'行动前'),h('b',null,eff.before+'%')),h('span',{className:'sg-arrow'},'→ 正确归属比例 →'),h('span',null,h('small',{className:'sg-muted'},'复测'+(eff.date?'（'+String(eff.date).slice(5)+'）':'')),h('b',{className:'sg-ok'},eff.after+'%'))):null,
       h('div',{className:'sg-meta'},x.priority?pill('todo',x.priority):null,pill('src',x.src),x.sourceReportId?h('span',{className:'sg-muted'},'报告 '+String(x.sourceAt||'').slice(0,10)+' · '+String(x.sourceReportId).slice(0,8)):null,stRec?.doneAt?h('span',{className:'sg-muted'},String(stRec.doneAt).slice(0,10)+' 完成'):null,stRec?.startedAt?h('span',{className:'sg-muted'},'复测发起于 '+String(stRec.startedAt).slice(0,10)):null)),
      h('div',{className:'sg-ctl'},
       st==='todo'?pill('todo','待做'):st==='done'?pill('done','已做','check'):st==='retest'?pill('retest','复测中','clock'):st==='retest-attention'?pill('todo','复测待处理'):pill('done','已复测','check'),
@@ -1280,7 +1549,7 @@ function createApplication(React,logic){
        st==='retest-done'?button('再次复测',()=>doRetest(x),false,busy,'sm'):null)));
    };
    const openItems=actItems.filter(x=>!completed(x));
-   const doneItems=actItems.filter(completed);
+   const doneItems=[...new Map([...completedActionHistory(state,[...reportItems,...actItems]),...actItems.filter(completed)].map(x=>[x.key,x])).values()];
    const actionsBody=openItems.length?h('div',null,openItems.map(x=>actionRow(x,false)))
     :h('div',{className:'sg-stack'},h('p',{className:'sg-muted'},actItems.length?'当前报告行动已完成。':'暂无报告行动。完成采集或导入资料后生成报告。'),h('div',{className:'sg-row'},button('去采集或导入',()=>go('collect')),button('去生成报告',()=>go('reports'),true)));
    const doneBody=doneItems.length?h('div',{className:'sg-done-list'},doneItems.map(x=>h('div',{className:'sg-done-item',key:x.key},
@@ -1318,63 +1587,106 @@ function createApplication(React,logic){
     actionFilter==='pending'?(todoItems.length?h('div',{className:'sg-task-list'},...todoItems):h('p',{className:'sg-muted'},'暂无待处理的采集或核对任务。')):doneBody,
     activitySection);
    content=h(React.Fragment,null,
-    header('行动','处理待办、执行报告建议，并记录完成情况',button('查看看板',()=>go('board')),button('新建采集',()=>go('collect'),true)),
+    header('行动',websitePlan?'按官网现状安排下一步，记录执行与复测结果':'处理待办、执行报告建议，并记录完成情况',button('查看看板',()=>go('board')),button('新建采集',()=>go('collect'),true)),
     h('div',{className:'sg-action-layout'},
-     cardWithAction('下一步行动',reportPlan.report?'依据最新已完成 GEO / SEO 报告 · '+openItems.length+' 项待做':actItems.length?'尚无已完成报告，暂显示规则提醒':'生成报告后，这里会列出下一步行动',actionsBody,h('div',{className:'sg-row'},button('查看报告',()=>{setOpenHist(reportPlan.report?.parentId||reportPlan.report?.id||null);go('reports');},false,!reportPlan.report,'sm'),button('生成报告',()=>go('reports'),false,false,'sm'))),
+     cardWithAction('下一步行动',websitePlan?'10 月 20 日官网核查 · '+openItems.length+' 项待做 · 完成后请记录修改链接':reportPlan.report?'依据最新已完成 GEO / SEO 报告 · '+openItems.length+' 项待做':actItems.length?'尚无已完成报告，暂显示规则提醒':'生成报告后，这里会列出下一步行动',actionsBody,h('div',{className:'sg-row'},button('查看报告',()=>{setOpenHist(reportPlan.report?.parentId||reportPlan.report?.id||null);go('reports');},false,!reportPlan.report,'sm'),button('生成报告',()=>go('reports'),false,false,'sm'))),
      card('任务进度',null,progressBody)));
   }
   if(view==='board'){
    const f={};if(boardPlatform)f.platform=boardPlatform;if(boardGroup)f.group=boardGroup;
-   const weeks=weeklyAnalyses(state,Number(boardWeeks),boardMode==='geo'?f:{});
-   const fallback=weeks.slice().reverse().find(w=>!w.current&&(boardMode==='geo'?w.total:w.a.seo.length||w.a.traffic.length))||weeks.slice().reverse().find(w=>!w.current)||weeks.at(-1);
+   const searchWeeks=weeklyAnalyses(state,Number(boardWeeks),{});
+   const geoTests=boardMode==='geo'?boardGeoTests(state,Number(boardWeeks),f):[];
+   const weeks=boardMode==='geo'&&geoTests.length?geoTests:boardMode==='geo'?[{...searchWeeks.at(-1),id:'no-test',a:analyse({...state,records:[]},f),total:0,ours:0,cited:0,rival:0,current:false,testPeriod:true,label:'暂无测试',name:'暂无测试'}]:searchWeeks;
+   const fallback=weeks.slice().reverse().find(w=>(boardMode==='geo'?w.total:!w.current&&(w.a.seo.length||w.a.traffic.length)))||weeks.slice().reverse().find(w=>!w.current)||weeks.at(-1);
    const chosenWeek=weeks.find(w=>w.id===selectedWeek)||fallback;
-   const aB=chosenWeek.a,aTraffic=weeklyAnalyses(state,Number(boardWeeks),{}).find(w=>w.id===chosenWeek.id).a;
+   const chosenCoverage=weeklyCoverage(chosenWeek,state);
+   const aB=chosenWeek.a,aTraffic=(searchWeeks.find(w=>w.id===chosenWeek.id)||searchWeeks.at(-1)).a;
    const plats=[...new Set(state.records.filter(r=>r.kind==='geo').map(r=>r.platform).filter(Boolean))];
    const groups=[...new Set(state.records.filter(r=>r.kind==='geo').map(r=>r.group).filter(Boolean))];
    const aiRefs=aTraffic.seoBoard.aiReferrers||[],aiTotal=aiRefs.reduce((t,x)=>t+x.visits,0);
    const unknownPeriods=state.records.filter(r=>['seo','traffic'].includes(r.kind)&&(!r.date||isUnweeklyRecord(r,state))).length;
-   const keywordDays=[...new Set(aTraffic.seo.filter(r=>r.keyword&&r.keyword!=='（整站）'&&!r.page).map(r=>shanghaiDay(r.date)).filter(Boolean))].sort();
+   const latestBingDay=state.records.filter(r=>r.kind==='seo'&&(r.dimension==='query-daily'||r.keyword==='（整站）')&&searchProvider(r,state)==='Bing'&&!r.invalidatedAt&&!state.imports.find(b=>b.id===r.batchId)?.revoked).map(r=>shanghaiDay(r.date)).filter(Boolean).sort().at(-1);
    const keywordWeekRecords=[...aTraffic.seo,...state.records.filter(r=>r.kind==='seo'&&r.periodFrom===chosenWeek.from&&r.periodTo===chosenWeek.to&&!r.invalidatedAt&&!state.imports.find(b=>b.id===r.batchId)?.revoked)];
-   const keywordRows=keywordScope==='latest'?latestKeywordSnapshots(state):[...new Set(keywordWeekRecords.map(r=>searchProvider(r,state)))].flatMap(source=>analyse({...state,records:keywordWeekRecords.filter(r=>searchProvider(r,state)===source&&!r.page)},{}).seoAgg.keywords.filter(k=>k.name!=='（整站）').map(k=>({...k,source,date:chosenWeek.name})));
-   const previousFrom=new Date(Date.parse(chosenWeek.from+'T00:00:00Z')-7*86400000).toISOString().slice(0,10),previousTo=new Date(Date.parse(chosenWeek.to+'T00:00:00Z')-7*86400000).toISOString().slice(0,10);
-   const rankCell=k=>{if(keywordScope!=='week'||k.source!=='Bing')return [Number.isFinite(k.position)?k.position.toFixed(1):'此数据源未提供',keywordScope==='week'?'未提供上周数据':'不适用',keywordScope==='week'?'无法比较':'不适用'];const current=bingWeeklyRankReference(state,k.name,chosenWeek.from,chosenWeek.to,k.site),previous=bingWeeklyRankReference(state,k.name,previousFrom,previousTo,k.site);const value=r=>r?r.position.toFixed(1)+'（'+r.date+'，API参考）':'本周无排名参考';const delta=current&&previous?previous.position-current.position:null;return [Number.isFinite(k.position)?k.position.toFixed(1)+'（周平均）':value(current),previous?value(previous):'上周无排名参考',delta===null?'无法比较':delta===0?'持平':(delta>0?'上升 ':'下降 ')+Math.abs(delta).toFixed(1)+' 位（参考）'];};
-   const allKeys=keywordRows.filter(k=>keywordSource==='all'||k.source===keywordSource).slice().sort((a,b)=>keywordSort==='position'?(a.position??Infinity)-(b.position??Infinity)||(b.clicks??0)-(a.clicks??0):keywordSort==='ctr'?(b.ctr??-1)-(a.ctr??-1)||(b.clicks??0)-(a.clicks??0):(b[keywordSort]??0)-(a[keywordSort]??0)||(b.impressions??0)-(a.impressions??0));
-   const kw=allKeys.filter(k=>keywordFilter==='all'||keywordFilter==='top'&&k.position!==null&&k.position<=3||keywordFilter==='near'&&k.position>=4&&k.position<=15||keywordFilter==='later'&&k.position>=16||keywordFilter==='low'&&k.impressions>=100&&k.ctr!==null&&k.ctr<0.02);
+   const keywordRows=[...new Set(keywordWeekRecords.map(r=>searchProvider(r,state)))].flatMap(source=>analyse({...state,records:keywordWeekRecords.filter(r=>searchProvider(r,state)===source&&!r.page)},{}).seoAgg.keywords.filter(k=>k.name!=='（整站）').map(k=>({...k,source,date:chosenWeek.name})));
+   const reportComparison=keywordReportComparison(state,keywordSource,chosenWeek.from,chosenWeek.to);
+   const displayedKeywordRows=keywordMode==='report'?reportComparison.rows:keywordRows;
+   const allKeys=displayedKeywordRows.filter(k=>keywordSource==='all'||k.source===keywordSource).slice().sort((a,b)=>keywordSort==='position'?(a.position??Infinity)-(b.position??Infinity)||(b.clicks??0)-(a.clicks??0):keywordSort==='ctr'?(b.ctr??-1)-(a.ctr??-1)||(b.clicks??0)-(a.clicks??0):(b[keywordSort]??0)-(a[keywordSort]??0)||(b.impressions??0)-(a.impressions??0));
+   const kw=allKeys;
+   const pageReport=importedPageReport(state,keywordSource,chosenWeek.from,chosenWeek.to);
+   const pageRows=(keywordMode==='report'?pageReport.rows:[]).map(r=>({name:r.page,clicks:r.clicks,impressions:r.impressions,position:r.position,ctr:r.impressions>0&&Number.isFinite(r.clicks)?r.clicks/r.impressions:null}));
+   const shownPages=pageRows.length?pageRows:aTraffic.seoAgg.pages;
+   const closeBingDetail=()=>{bingRequest.current++;setBingDetailKeyword('');setBingDetailStatus('idle');setBingDetailError('');};
+   const loadBingKeyword=async(keyword,force=false)=>{
+    const request=++bingRequest.current;if(!bingDetailKeyword)bingTrigger.current=document.activeElement;setBingDetailKeyword(keyword);setBingDetailDate('');setBingDetailError('');
+    if(!force&&state.bingKeywordDetails?.['q:'+keyword]){setBingDetailStatus('ready');return;}
+    setBingDetailStatus('loading');
+    try{await call('bing-keyword-details',{keyword,force});if(request!==bingRequest.current)return;await refresh();if(request===bingRequest.current)setBingDetailStatus('ready');}
+    catch(e){if(request!==bingRequest.current)return;setBingDetailStatus('error');setBingDetailError(/接口不存在|404|尚未加载/.test(e.message)?'当前运行的 DSH 后台尚未加载页面排名接口。请正常退出并重新打开 DSH，再点击重试。':e.message);}
+   };
+   const keywordName=k=>k.source==='Bing'?h('div',null,k.name,h('div',null,button('查看页面排名',()=>loadBingKeyword(k.name),false,busy,'sm'))):k.name;
+   const bingKeywordPanel=()=>{
+    if(!bingDetailKeyword)return null;
+    const d=state.bingKeywordDetails?.['q:'+bingDetailKeyword],date=bingDetailDate||d?.coverage?.[0]?.date||'';
+    const coverage=d?.coverage?.find(c=>c.date===date);
+    const rows=(d?.pages||[]).flatMap(p=>p.snapshots.filter(r=>r.date===date).map(r=>{
+     let home=false;try{home=new URL(p.page).pathname==='/';}catch{}
+     const distribution=h('details',null,h('summary',null,'展开位置分布'),r.positions.length?table(['位置','曝光','点击'],r.positions.slice().sort((a,b)=>a.position-b.position).map(x=>['第 '+x.position+' 位',x.impressions,x.clicks??'—'])):empty('未返回位置明细。'));
+     const position=r.complete&&r.detailPosition!==null?r.detailPosition.toFixed(2)+'（按曝光计算）':r.apiPosition!==null?r.apiPosition.toFixed(2)+'（API整数参考，明细不完整）':'未提供';
+     return [p.page+(home?'（首页）':''),r.impressions??'—',r.clicks??'—',position,distribution];
+    }));
+    const body=!d?empty(bingDetailStatus==='loading'?'正在读取页面和位置曝光，结果会显示在这里…':bingDetailStatus==='error'?'本次读取未完成。':'暂无此词的页面明细。'):h(React.Fragment,null,
+     h('p',{className:'sg-note'},'数据来源：Bing 官方 API。'+d.basis+'；获取时间 '+d.fetchedAt.slice(0,16).replace('T',' ')+' UTC。'),
+     d.coverage.length?select(date,setBingDetailDate,d.coverage.map(c=>[c.date,c.date.slice(0,10)+'（API统计日期）']),'页面排名统计日期'):empty('接口未返回此词的页面数据；不等于没有排名。'),
+     coverage&&h('p',{className:'sg-note'},'页面曝光合计 '+coverage.observedImpressions+'；同日期关键词总曝光 '+(coverage.totalImpressions??'未提供')+'。'+(coverage.complete?'页面合计与关键词总量一致。':'覆盖未确认或不完整，不将页面加权结果视为关键词全量平均排名。')),
+     d.errors.length?h('p',{className:'sg-note'},'部分接口失败：'+d.errors.join('；')):null,
+     table(['页面','曝光','点击','页面平均位置','各位置曝光'],rows));
+    return h('dialog',{className:'sg-detail-dialog',ref:bingDialogRef,'aria-label':'关键词页面排名 · '+bingDetailKeyword,onCancel:e=>{e.preventDefault();closeBingDetail();}},
+     card('关键词页面排名 · '+bingDetailKeyword,'查看首页与其他页面各自的位置；以下为 API 返回的统计日期',h('div',{className:'sg-toolbar'},button(bingDetailStatus==='loading'?'正在读取…':'刷新页面明细',()=>loadBingKeyword(bingDetailKeyword,true),false,bingDetailStatus==='loading'),button('关闭明细',closeBingDetail)),
+      bingDetailStatus==='loading'&&h('p',{role:'status'},'正在从 Bing 读取此词明细，请稍候…'),
+      bingDetailError&&h('div',{role:'alert',className:'sg-alert'},bingDetailError,button('重试',()=>loadBingKeyword(bingDetailKeyword,true))),body));
+   };
    const detailIds=entity=>aB.geo.filter(r=>entity==='none'?!(state.brand.aliases||[]).some(al=>containsBrand(r.answer,al))&&!['ours','mixed','rival'].includes(r.entityEffective):entity==='unknown'?(!r.entityEffective||r.entityEffective==='unknown')&&(state.brand.aliases||[]).some(al=>containsBrand(r.answer,al)):r.entityEffective===entity).map(r=>r.id);
    const entitySegments=[['ours','明确我方','#526be7'],['rival','同名其他主体','#e9a04a'],['mixed','混合或混淆','#9476d5'],['unknown','提及但待判定','#a9b1c1'],['none','未提及','#e8ecf3']];
    const openRecords=ids=>{setFilter({});setLastEvidence(ids);setEvKind('geo');setAnalysisTab('records');go('evidence');};
    const fmt=v=>v===null||v===undefined?'—':(v*100).toFixed(1)+'%';
-   const weeklyTable=table(boardMode==='geo'?['周（点击查看）','状态','有效样本','我方提及率','官方来源引用率','同名主体占比']:['周（点击查看）','状态','搜索曝光','点击','CTR','官网访问','AI 来源访问'],weeks.slice().reverse().map(w=>{
+   const weeklyTable=table(boardMode==='geo'?['测试（点击查看）','状态','有效样本','我方提及率','官方来源引用率','同名主体占比']:['周（点击查看）','状态','Google 点击','Google 曝光','Bing 点击','Bing 曝光','官网浏览量（PV）'],weeks.slice().reverse().map(w=>{
      const a=w.a,t=a.seoAgg.totals,visits=a.seoBoard.site?.visits??a.seoBoard.totalChannelVisits;
-     return [button(w.name,()=>setSelectedWeek(w.id),w.id===chosenWeek.id,false,'sm'),w.current?'进行中':'完整周',...(boardMode==='geo'?[w.total,w.total?fmt(w.ours/w.total):'—',w.total?fmt(w.cited/w.total):'—',w.total?fmt(w.rival/w.total):'—']:[a.seo.length?t.impressions:'—',a.seo.length?t.clicks:'—',fmt(t.ctr),a.traffic.length?visits:'—',a.traffic.length?a.seoBoard.aiReferrers.reduce((n,x)=>n+x.visits,0):'—'])];
+     return [button(w.name,()=>setSelectedWeek(w.id),w.id===chosenWeek.id,false,'sm'),w.current?'进行中':boardMode==='geo'?'已采集':weeklyCoverage(w,state).searchDays===7&&weeklyCoverage(w,state).trafficDays===7?'已结束 · 两项均覆盖7天':'已结束 · 数据未齐',...(boardMode==='geo'?[w.total,w.total?fmt(w.ours/w.total):'—',w.total?fmt(w.cited/w.total):'—',w.total?fmt(w.rival/w.total):'—']:[boardSourceTotals(w,state,'GSC').clicks??'—',boardSourceTotals(w,state,'GSC').impressions??'—',boardSourceTotals(w,state,'Bing').clicks??'—',boardSourceTotals(w,state,'Bing').impressions??'—',a.traffic.length?visits:'—'])];
    }));
    content=h(React.Fragment,null,
-    header('看板','按周看变化，进入一周查看原因',button('去行动页',()=>go('action')),button('新建采集',()=>go('collect'),true)),
-    h('div',{className:'sg-filters sg-board-filters'},h('div',{className:'sg-seg','aria-label':'SEO GEO 看板切换'},[['geo','GEO · AI 回答表现'],['seo','SEO · 搜索与网站流量']].map(([id,label])=>h('button',{key:id,type:'button',className:boardMode===id?'on':'',onClick:()=>setBoardMode(id)},label))),select(boardWeeks,setBoardWeeks,[['8','最近 8 周'],['12','最近 12 周'],['26','最近 26 周']],'周趋势范围'),boardMode==='geo'&&select(boardPlatform,setBoardPlatform,[['','全部平台'],...plats.map(x=>[x,x])],'平台'),boardMode==='geo'&&select(boardGroup,setBoardGroup,[['','全部题型'],...groups.map(x=>[x,x])],'题型')),
-    boardMode==='geo'?kpiRow(aB,weeks,state.records.filter(r=>r.kind==='geo'&&!r.eligible&&weekStart(r.date)===chosenWeek.id).length):h('div',{className:'sg-kpis'},[['搜索曝光',aTraffic.seo.length?aTraffic.seoAgg.totals.impressions:'—','搜索结果中的展示次数'],['搜索点击',aTraffic.seo.length?aTraffic.seoAgg.totals.clicks:'—','用户从搜索结果进入网站'],['官网访问',aTraffic.traffic.length?(aTraffic.seoBoard.site?.visits??aTraffic.seoBoard.totalChannelVisits):'—','网站统计记录的访问次数'],['AI 来源访问',aTraffic.traffic.length?aiTotal:'—','来自已识别 AI 网站的访问']].map(([label,value,note])=>h('article',{className:'sg-kpi',key:label},h('span',{className:'sg-kpi-label'},label),h('div',{className:'sg-kpi-val'},typeof value==='number'?value.toLocaleString('zh-CN'):value),h('span',{className:'sg-kpi-note'},note)))),
-    h('div',{className:'sg-board-overview'},
-     card('每周表现趋势','北京时间 · 周一至周日 · '+(chosenWeek.current?'所选周进行中':'指标对应下方所选周'),
-      boardMode==='geo'?(weeks.some(w=>w.total)?trendChart(weeks,state.activities,false):empty('暂无可按周统计的有效 AI 回答。')):h('div',{className:'sg-trend-pair'},h('div',null,h('h3',null,'搜索点击'),volumeTrend(weeks,'clicks')),h('div',null,h('h3',null,'官网访问'),volumeTrend(weeks,'visits'))),
-      h('details',{className:'sg-dt'},h('summary',null,'展开每周数据明细'),weeklyTable),
-      h('p',{className:'sg-note'},'缺失数据留空。行动标记表示发生时间，不代表因果关系。'+(unknownPeriods?' '+unknownPeriods+' 条累计快照／日期不完整数据另行查看。':''))),
-     card('查看某一周','选择周次，查看该周的指标与分布',h('div',{className:'sg-week-list'},weeks.slice().reverse().map(w=>h('button',{type:'button',key:w.id,className:'sg-week-item'+(w.id===chosenWeek.id?' on':''),onClick:()=>setSelectedWeek(w.id),'aria-label':w.name,'aria-pressed':w.id===chosenWeek.id},h('span',null,h('b',null,w.from.slice(5)+' — '+w.to.slice(5)),h('small',null,w.current?'进行中':(boardMode==='geo'?w.total+' 条有效样本':w.a.seo.length||w.a.traffic.length?'有数据':'暂无数据'))),h('span',null,boardMode==='geo'?(w.total?fmt(w.ours/w.total):'—'):(w.a.seo.length?w.a.seoAgg.totals.clicks.toLocaleString()+' 次':'—'))))))) ,
-    h('div',{className:'sg-sect'},'周详情 · '+chosenWeek.name+(chosenWeek.current?'（进行中）':'')),
+    header('看板',boardMode==='geo'?'按测试时间对比，进入一次测试查看原因':'按周日至周六统计，进入一周查看原因',button('去行动页',()=>go('action')),button('新建采集',()=>go('collect'),true)),
+    h('div',{className:'sg-filters sg-board-filters'},h('div',{className:'sg-seg','aria-label':'SEO GEO 看板切换'},[['geo','GEO · AI 回答表现'],['seo','SEO · 搜索与网站流量']].map(([id,label])=>h('button',{key:id,type:'button',className:boardMode===id?'on':'',onClick:()=>{setBoardMode(id);setSelectedWeek('');}},label))),select(boardWeeks,setBoardWeeks,[['8',boardMode==='geo'?'最近 8 次测试':'最近 8 周'],['12',boardMode==='geo'?'最近 12 次测试':'最近 12 周'],['26',boardMode==='geo'?'最近 26 次测试':'最近 26 周']],boardMode==='geo'?'测试次数范围':'周趋势范围'),boardMode==='geo'&&select(boardPlatform,setBoardPlatform,[['','全部平台'],...plats.map(x=>[x,x])],'平台'),boardMode==='geo'&&select(boardGroup,setBoardGroup,[['','全部题型'],...groups.map(x=>[x,x])],'题型')),
+
+    h('div',{className:'sg-board-overview sg-overview-main'},
+     card(boardMode==='geo'?'GEO · 同题同平台对比':'SEO · 同周期表现',boardMode==='geo'?'共同范围内独立统计 · 主体按统一规则复算 · 新增平台单列':'Google、Bing 与 Cloudflare 分开统计；同来源、同星期、同天数比较',boardMode==='geo'?geoComparison(weeks,chosenWeek,state.brand):seoComparison(weeks,chosenWeek,state)),
+     card(boardMode==='geo'?'选择测试':'查看某一周',boardMode==='seo'?'Google与Bing点击分别显示；不与官网PV相加':'按测试启动时间排列；右侧为全批次原判定比例，补采合并显示',h('div',{className:'sg-week-list'},weeks.slice().reverse().map(w=>h('button',{type:'button',key:w.id,className:'sg-week-item'+(w.id===chosenWeek.id?' on':''),onClick:()=>setSelectedWeek(w.id),'aria-label':w.name,'aria-pressed':w.id===chosenWeek.id},h('span',null,h('b',null,boardMode==='geo'?w.label:w.from.slice(5)+' — '+w.to.slice(5)),h('small',null,boardMode==='geo'?(w.current?'进行中':w.total+' 条有效样本'):(w.current?'进行中 · ':'')+weeklyCoverage(w,state).searchLabel+'；PV '+weeklyCoverage(w,state).trafficDays+'/7天')),h('span',null,boardMode==='geo'?(w.total?fmt(w.ours/w.total):'—'):h('span',null,['GSC','Bing'].map(provider=>{const t=boardSourceTotals(w,state,provider);return h('small',{key:provider,style:{color:provider==='GSC'?'#2563eb':'#087f8c'}},(provider==='GSC'?'Google':'Bing')+' '+(t.clicks===null?'—':t.clicks.toLocaleString())+' 点击');})))))))) ,
+    boardMode==='seo'&&h(DemandSignals,{state,busy,onSync:()=>perform(async()=>{await call('bing-demand-sync',{keywords:['dsh','dsh desktop','deepseek desktop','dsh deepseek']});await refresh();setMessage('Bing平台需求已更新');})}),
+    h('details',{className:'sg-history'},h('summary',null,boardMode==='geo'?'查看测试历史与明细':'查看历史趋势与每周明细'),card(boardMode==='geo'?'历次测试趋势':'每周表现趋势',boardMode==='geo'?'北京时间 · 按测试启动时间排列':'周日至周六 · 各来源按原始统计日 · '+(chosenWeek.current?'所选周进行中':'指标对应下方所选周'),
+      boardMode==='geo'?(weeks.some(w=>w.total)?trendChart(weeks,state.activities,false):empty('暂无可按周统计的有效 AI 回答。')):h('div',{className:'sg-trend-pair'},h('div',null,h('h3',{style:{color:'#2563eb'}},'Google 搜索点击'),volumeTrend(weeks,'clicks',state,'GSC')),h('div',null,h('h3',{style:{color:'#087f8c'}},'Bing 搜索点击'),volumeTrend(weeks,'clicks',state,'Bing')),h('div',null,h('h3',null,'官网浏览量（PV）'),volumeTrend(weeks,'visits',state))),
+      h('details',{className:'sg-dt'},h('summary',null,boardMode==='geo'?'展开每次测试明细':'展开每周数据明细'),weeklyTable),
+      h('p',{className:'sg-note'},(boardMode==='seo'?'两图独立纵轴；实线连接覆盖7天的相邻周，虚线表示至少一周覆盖不足7天。本周用空心点和虚线连接，表示截至目前的部分数据，不与完整周直接比较。缺失留空；覆盖天数不代表采样完整或无延迟。':'按每次测试汇总有效回答；同一批次跨天补采仍计入该次测试。不同测试的题目、平台和账号条件可能不同，不直接作为效果归因。')+'行动标记表示发生时间，不代表因果关系。'+(unknownPeriods?' '+unknownPeriods+' 条累计快照／日期不完整数据另行查看。':'')))),
+    h('div',{className:'sg-sect'},(boardMode==='geo'?'测试详情 · ':'周详情 · ')+chosenWeek.name+(chosenWeek.current?'（进行中）':'')),
+    boardMode==='seo'&&h('p',{className:'sg-note'},'数据覆盖：'+chosenCoverage.searchLabel+'；'+chosenCoverage.trafficLabel+'。日期已结束不等于数据齐全。'),
     boardMode==='geo'?h(React.Fragment,null,
 
      h('div',{className:'sg-cols sg-g11'},
       card('AI 在说谁？','各分类互斥；点击分类查看原始回答',h('div',{className:'sg-donut-wrap'},h('div',{className:'sg-donut',style:{'--donut-fill':aB.geo.length?'conic-gradient('+entitySegments.map(([id,label,color],i,arr)=>{const prev=arr.slice(0,i).reduce((n,[k])=>n+detailIds(k).length,0)/aB.geo.length*100;return color+' '+prev+'% '+(prev+detailIds(id).length/aB.geo.length*100)+'%';}).join(',')+')':'#edf0f6'}},h('span',null,h('b',null,aB.geo.length),'有效样本')),table(['主体分类','回答数','占有效样本'],entitySegments.map(([id,label,color])=>{const ids=detailIds(id);return [h('span',{className:'sg-class-label'},h('i',{className:'sg-class-swatch',style:{background:color},'aria-hidden':'true'}),button(label,()=>openRecords(ids),false,!ids.length,'sm')),ids.length,aB.geo.length?fmt(ids.length/aB.geo.length):'—'];})))),
       card('AI 有没有引用我们的官方来源？','包含官网或配置的官方来源（如官方仓库）；引用不等于推荐',h('p',{className:'sg-kpi-val'},aB.geo.length?fmt(aB.cited/aB.geo.length):'—'),h('p',null,aB.cited+' / '+aB.geo.length+' 条有效回答'),button('查看引用回答',()=>openRecords(aB.geo.filter(r=>(r.citations||[]).some(u=>isOfficialCitation(u,state.brand))).map(r=>r.id)),false,!aB.cited),hbars(aB.geo.reduce((acc,r)=>{for(const u of r.citations||[]){if(!isOfficialCitation(u,state.brand))continue;const name=canonicalUrl(u);let row=acc.find(x=>x.name===name);if(!row){row={name,value:0};acc.push(row);}if((r.citations||[]).findIndex(c=>canonicalUrl(c)===name)===(r.citations||[]).indexOf(u))row.value++;}return acc;},[]).sort((a,b)=>b.value-a.value).slice(0,8),{fmtv:v=>v+' 条回答'}))),
-     card('各 AI 平台表现','比较同一周内各平台的主体判定分布',platformMatrix(aB,state.brand)),
-     card('各题型表现','确认我方与引用官网均以该题型的有效样本为分母',table(['题型','有效样本','确认我方','引用官网'],[...new Set(aB.geo.map(r=>r.group||'未分类'))].map(g=>{const rows=aB.geo.filter(r=>(r.group||'未分类')===g);return [g,rows.length,fmt(rows.filter(r=>r.entityEffective==='ours').length/rows.length),fmt(rows.filter(r=>(r.citations||[]).some(u=>isOfficialCitation(u,state.brand))).length/rows.length)];}))),rankingCard(aB)):
+     card('各 AI 平台表现','比较本次测试内各平台的主体判定分布',platformMatrix(aB,state.brand)),
+     card('各题型表现','确认我方与引用官网均以本次测试该题型的有效样本为分母',table(['题型','有效样本','确认我方','引用官网'],[...new Set(aB.geo.map(r=>r.group||'未分类'))].map(g=>{const rows=aB.geo.filter(r=>(r.group||'未分类')===g);return [g,rows.length,fmt(rows.filter(r=>r.entityEffective==='ours').length/rows.length),fmt(rows.filter(r=>(r.citations||[]).some(u=>isOfficialCitation(u,state.brand))).length/rows.length)];}))),rankingCard(aB)):
     h(React.Fragment,null,
-     card('本周搜索与流量','SEO 搜索指标与网站访问分别统计',table(['指标','本周数据'],[['搜索曝光',aTraffic.seo.length?aTraffic.seoAgg.totals.impressions:'—'],['搜索点击',aTraffic.seo.length?aTraffic.seoAgg.totals.clicks:'—'],['点击率 CTR',fmt(aTraffic.seoAgg.totals.ctr)],['官网访问',aTraffic.traffic.length?(aTraffic.seoBoard.site?.visits??aTraffic.seoBoard.totalChannelVisits):'—'],['已识别 AI 网站来源访问',aTraffic.traffic.length?aiTotal:'—']])),
      h('div',{className:'sg-cols sg-g11'},
-      card('访问来源渠道','占比以可识别的渠道访问合计为分母',aTraffic.seoBoard.channels.length?hbars(aTraffic.seoBoard.channels.map(x=>({name:x.name,value:x.visits})),{fmtv:v=>v+' 次'}):empty('本周暂无来源明细。')),
-      card('来自 AI 网站的官网访问','网站统计记录的来源访问次数；不等于引用次数或独立访客数',aiRefs.length?table(['AI 平台','原始来源','访问次数','占渠道访问'],aiRefs.map(x=>[x.platform,x.name,x.visits,fmt(x.share)])):empty('本周没有已识别的 AI 网站来源访问记录。'),h('p',{className:'sg-note'},'仅按已确认的平台域名归类。其他来源保留在渠道列表；来源缺失的访问无法归因。数据以导入／同步记录为准。'))),
-     card('搜索词表现',keywordScope==='latest'?'按搜索引擎查看最新统计快照，默认按点击次数排序；无日期汇总不计入周指标':'周点击与曝光按所选周汇总；Bing 排名参考取该周日期最新的 API 快照，与前一周快照比较',h('div',{className:'sg-filters'},select(keywordScope,v=>{setKeywordScope(v);setKeywordFilter('all');setKeywordLimit(30);},[['latest','最新统计快照'],['week','所选周']],'搜索词数据范围'),select(keywordSource,v=>{setKeywordSource(v);setKeywordLimit(30);},[['GSC','Google（GSC）'],['Bing','Bing'],['all','全部来源（分别列出）'],['文件导入','其他文件导入']],'搜索引擎来源'),select(keywordSort,v=>{setKeywordSort(v);setKeywordLimit(30);},[['clicks','点击次数：高到低'],['impressions','曝光：高到低'],['position','平均位置：小到大'],['ctr','CTR：高到低']],'搜索词排序'),select(keywordFilter,v=>{setKeywordFilter(v);setKeywordLimit(30);},[['all','全部关键词'],['top','前 3 名'],['near','第 4–15 名'],['later','第 16 名及以后'],['low','曝光 ≥100、CTR <2%']],'搜索词筛选')),keywordSource==='Bing'&&button('同步 Bing 排名与流量',()=>perform(async()=>{setMessage('正在通过已配置的 Bing API 同步排名与流量…');const result=await call('bing-sync');await refresh();setMessage(result.note||'Bing 同步完成');}),false,busy),
-      kw.length?table(['搜索词','搜索引擎','统计日期 / 区间','平均位置 / 本周排名参考','前一周排名参考','较前一周变化','曝光','点击','CTR'],kw.slice(0,keywordLimit).map(k=>[k.name,k.source==='GSC'?'Google（GSC）':k.source,k.date,...rankCell(k),k.impressions??'—',k.clicks??'—',fmt(k.ctr)])):empty(allKeys.length?'当前筛选无匹配搜索词；可调整平均位置筛选。':keywordScope==='week'?(state.keywordDailySync?.status==='running'?'正在补齐 Bing 每日关键词明细，完成后自动更新。':state.keywordDailySync?.status==='failed'?'每日关键词同步失败：'+state.keywordDailySync.error:!state.credStatus?.bingApiKey?'本端尚未配置 Bing 数据源，发布更新不会带入另一端的私有数据。请在设置中配置 Bing 后同步。':'当前来源在所选周暂无每日关键词明细；可查看最新统计快照或切换来源。'):'当前来源尚无关键词快照；Google 请导入 GSC 查询表，Bing 请同步站长数据。'),keywordScope==='week'&&keywordSource==='Bing'&&!allKeys.length&&h('div',{className:'sg-toolbar'},state.credStatus?.bingApiKey&&button(state.keywordDailySync?.status==='running'?'正在补齐日明细…':'补齐关键词周数据',()=>perform(async()=>{setMessage('正在拉取 Bing 每日关键词明细…');const r=await call('bing-sync');await refresh();setMessage(r.note||'同步完成');}),true,busy||state.keywordDailySync?.status==='running'),button('查看最近有关键词的一周',()=>{const found=weeks.slice().reverse().find(w=>w.a.seoAgg.keywords.some(k=>k.name!=='（整站）'));if(found)setSelectedWeek(found.id);else setMessage('还没有关键词日明细，请先同步 Bing。');},false,busy),!state.credStatus?.bingApiKey&&button('配置 Bing 数据源',()=>go('settings'))),h('p',{className:'sg-note'},(keywordScope==='week'&&keywordSource==='Bing'?'Bing 本周关键词明细覆盖 '+keywordDays.length+' 个统计日'+(keywordDays.length?'（'+keywordDays[0]+' 至 '+keywordDays.at(-1)+'）':'')+'；缺失日期不补零，热门词合计不等于全站总量。':'')+'Bing API参考的统计区间未确认，不等于周平均排名；较前一周变化仅比较相邻周各自的最新参考，无数据不沿用旧值。Google 与 Bing 分别统计，Bing 数据不包含 Google。搜索平均位置是统计区间内的平均值，不是实时排名；列表顺序由排序选项决定。日期未知表示原表未提供，导出日期不作统计日期。4–15 为平均位置筛选。共 '+kw.length+' 个词。'),kw.length>keywordLimit&&button('显示更多关键词',()=>setKeywordLimit(keywordLimit+30))),
-     card('累计快照与区间汇总','这些数据不能拆成每周值，按原始数据范围查看',h('p',{className:'sg-note'},'Bing 快照保留接口统计日期，实际区间起止未知；本表独立展示，不计入周指标。'),table(['来源','搜索词 / 页面','记录日期 / 区间','曝光','点击','平均排名'],state.records.filter(r=>r.kind==='seo'&&isUnweeklyRecord(r,state)&&!r.invalidatedAt&&!state.imports.find(b=>b.id===r.batchId)?.revoked).slice().reverse().slice(0,100).map(r=>[searchProvider(r,state),r.keyword||r.page,r.periodFrom?r.periodFrom+' 至 '+r.periodTo:parseDateRange(r.raw?.['日期范围']||r.raw?.['Date range'])?r.raw?.['日期范围']||r.raw?.['Date range']:(shanghaiDay(r.date)||'未知')+'（统计日期，区间未知）',r.impressions??'—',r.clicks??'—',r.position??'—']))),
-     card('搜索落地页表现','本周搜索侧页面数据',aTraffic.seoAgg.pages.length?table(['页面','曝光','点击','CTR','平均排名'],aTraffic.seoAgg.pages.map(p=>[p.name,p.impressions,p.clicks,fmt(p.ctr),p.position===null?'—':p.position.toFixed(1)])):empty('本周暂无搜索落地页数据。'))));
+      card('来源渠道浏览量（估算PV）','按RUM来源比例分摊；与站长工具的搜索点击不是同一指标',aTraffic.seoBoard.channels.length?hbars(aTraffic.seoBoard.channels.map(x=>({name:x.name,value:x.visits})),{fmtv:v=>v.toLocaleString()+' PV'}):empty('本周暂无来源明细。')),
+      card('AI 来源浏览量（估算PV）','Cloudflare pageViews按RUM来源比例分摊；不是独立访客数',aiRefs.length?table(['AI 平台','原始来源','估算浏览量（PV）','占渠道浏览量'],aiRefs.map(x=>[x.platform,x.name,x.visits,fmt(aTraffic.seoBoard.totalChannelVisits>0?x.visits/aTraffic.seoBoard.totalChannelVisits:null)])):empty('本周没有已识别的 AI 网站来源访问记录。'),h('p',{className:'sg-note'},'仅按已确认的平台域名归类。其他来源保留在渠道列表；来源缺失的访问无法归因。数据以导入／同步记录为准。'))),
+     card('搜索词表现 · '+(keywordMode==='report'?'导入报表':chosenWeek.name),'平均位置越小越靠前；变化为上期平均位置减去本期平均位置',
+      h('div',{className:'sg-filters'},select(keywordSource,v=>{setKeywordSource(v);setKeywordLimit(30);},[['GSC','Google（GSC）'],['Bing','Bing']],'搜索引擎来源'),select(keywordMode,v=>{setKeywordMode(v);setKeywordLimit(30);},[['report','导入报表与排名对比'],['week','所选周日数据']],'搜索词数据范围'),select(keywordSort,v=>{setKeywordSort(v);setKeywordLimit(30);},[['clicks','点击次数：高到低'],['impressions','曝光：高到低'],['position','平均位置：小到大']],'搜索词排序'),keywordSource==='Bing'&&button(busy?'正在更新…':'更新 Bing 周数据',()=>perform(async()=>{setMessage('正在同步 Bing 点击与曝光…');const r=await call('bing-sync');await refresh();setMessage(/失败|限流/.test(r.note||'')?'同步已完成，但部分数据暂未取得；实际数据截止日期见搜索词卡片。':'Bing 周数据已更新。');}),false,busy)),
+      keywordSource==='Bing'&&keywordMode==='week'&&h('p',{className:'sg-note'},(latestBingDay?'Bing 日数据最新至 '+latestBingDay:'尚未取得 Bing 日数据')+'；仅展示所选周内已有的日数据，缺失日期不补零。'),
+      keywordMode==='report'&&h('p',{className:'sg-note'},'本期：'+reportComparison.label+'；上期：'+reportComparison.previousLabel+'。'+(reportComparison.comparable?'连续等长区间，可作周环比。':'区间不一致或未注明，以下为两次报表对比，不作为严格周环比。')),
+      kw.length?table(['搜索词','曝光','点击','CTR','本期平均位置',...(keywordMode==='report'?['上期平均位置','排名变化']:[])],kw.slice(0,keywordLimit).map(k=>[keywordName(k),k.impressions??'—',k.clicks??'—',fmt(k.ctr),Number.isFinite(k.position)?k.position.toFixed(2):'未提供',...(keywordMode==='report'?[Number.isFinite(k.previousPosition)?k.previousPosition.toFixed(2):'上期未收录',k.positionChange===null?'不可比较':Math.abs(k.positionChange)<0.005?'持平':(k.positionChange>0?'上升 ':'下降 ')+Math.abs(k.positionChange).toFixed(2)+' 位']:[])])):empty(keywordMode==='report'?'该范围暂无可用导入报表，可切换所选周日数据查看。':'该搜索引擎在 '+chosenWeek.name+' 暂无关键词周数据，缺失数据不补零。'),
+      h('p',{className:'sg-note'},'共 '+kw.length+' 个词。平均位置是统计平均值，不是当前搜索排名。Bing 页面明细可点击关键词旁的按钮查看。'),kw.length>keywordLimit&&button('显示更多关键词',()=>setKeywordLimit(keywordLimit+30))),
+     bingKeywordPanel(),
+     h('details',{className:'sg-card'},h('summary',null,'其他历史统计资料（不计入所选周）'),h('p',{className:'sg-note'},'API 排名快照与日期不完整的导入资料，仅供核对；不作为本周平均位置。'),table(['来源','搜索词','原统计日期 / 区间','曝光','点击','平均位置参考'],latestKeywordSnapshots(state).slice(0,100).map(k=>[k.source,keywordName(k),k.date,k.impressions??'—',k.clicks??'—',Number.isFinite(k.position)?k.position.toFixed(2):'未提供']))),
+     card('搜索落地页表现',pageRows.length?keywordSource+' 导入报表 · '+pageReport.label+'（独立于所选周）':'所选周日数据；区间报表不会拆日',shownPages.length?table(['页面','曝光','点击','CTR','平均排名'],shownPages.slice(0,pageLimit).map(p=>[p.name,p.impressions??'—',p.clicks??'—',fmt(p.ctr),Number.isFinite(p.position)?p.position.toFixed(2):'未提供'])):empty('本周暂无搜索落地页数据。'),shownPages.length>0&&h('p',{className:'sg-note'},'共 '+shownPages.length+' 个页面，已显示 '+Math.min(pageLimit,shownPages.length)+' 个。'),shownPages.length>pageLimit&&button('显示更多页面',()=>setPageLimit(pageLimit+20)))));
   }
   if(view==='collect'){
    const qs=question.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
@@ -1386,7 +1698,7 @@ function createApplication(React,logic){
      field('问题集（每行一题，30 题上限）',h('textarea',{'aria-label':'问题集',value:question,onChange:e=>setQuestion(e.target.value),placeholder:'你的品牌是什么？\n你的产品适合哪些用户？'})),
      h('div',{className:'sg-stack'},
       field('题型',select(group,setGroup,['品牌','品类','场景','对比','信任','安装','未分类'].map(x=>[x,x]),'题型')),
-      field('复用上一批',select(reuseId,v=>applyReuse(v),[['','不复用'],...(state.batches||[]).slice().reverse().map(b=>[b.id,new Date(b.createdAt).toISOString().slice(0,10)+' · '+b.questions.length+' 题 · '+String(b.name).slice(0,14)])],'复用上一批')))),
+      field('复用上一批',select(reuseId,v=>applyReuse(v),[['','不复用'],...(state.batches||[]).filter(b=>!b.deletedAt).slice().reverse().map(b=>[b.id,new Date(b.createdAt).toISOString().slice(0,10)+' · '+b.questions.length+' 题 · '+String(b.name).slice(0,14)])],'复用上一批')))),
     h('div',{className:'sg-row'},button(showDemand?'收起需求推荐':'让 DSH 按需求推荐问句',()=>setShowDemand(!showDemand),false,busy,'sm'),h('span',{className:'sg-muted'},'监测目标：'+(state.brand.name||'未配置品牌')+'（'+(state.brand.officialUrl||'未配置官网')+'）')),
     showDemand&&h('div',{className:'sg-stack'},demandForm,questionPanel)));
    const step2=h('div',{className:'sg-step'},h('span',{className:'sg-n'},'2'),h('div',{style:{flex:1,minWidth:0}},h('h3',null,'平台 ',h('span',{className:'sg-muted',style:{fontWeight:400,fontSize:'12px'}},'· 绿点已验收 · 黄点需登录 · 灰点未自检')),
@@ -1412,18 +1724,27 @@ function createApplication(React,logic){
      schedWhen!=='once'&&field('时间',input(schedTime,setSchedTime,'时间','time')),
      h('span',{className:'sg-sp',style:{flex:1}}),
      h('span',{className:'sg-muted'},qs.length+' 题 × '+chosenReady.length+' 平台 × '+repeat+' 轮 = '+estItems+' 项 · 约 '+Math.max(1,Math.ceil(estItems*16/60))+' 分钟'),
-     button('开始采集',startCollect,true,busy))));
+     collectionFeedback?h('div',{className:'sg-alert',role:'alert'},collectionFeedback):null,button('开始采集',startCollect,true,busy))));
    const taskCard=card('采集任务','每个任务包含问题集和多个平台采样项；各平台并行、同平台逐题执行',
+    collectionFeedback?h('div',{className:'sg-alert',role:'alert','aria-label':'采集启动状态'},collectionFeedback,button('前往连接设置',()=>go('settings'),false,busy,'sm')):null,
+    !state.features?.batchDelete?h('p',{className:'sg-note'},'删除任务功能已更新。请在当前采集停止后重启 DSH，启用删除与恢复；运行中的任务需先停止。'):null,
     batches.length?table(['任务','日期','进度','状态','操作'],batches.slice().reverse().map(b=>[
-     h('div',null,h('b',null,b.name),h('br',null),h('span',{className:'sg-muted'},b.questions.length+' 题 × '+b.platformIds.length+' 平台')),
+     h('div',null,h('b',null,b.name),h('br',null),h('span',{className:'sg-muted'},b.questions.length+' 题 × '+b.platformIds.length+' 平台'),
+      b.failed?h('details',{className:'sg-dt','aria-label':b.name+'失败明细'},h('summary',null,'展开失败明细（'+b.failed+'）'),
+       b.items.filter(t=>['failed','blocked','needs_login'].includes(t.status)).map(t=>h('div',{key:t.id,style:{padding:'10px 0',borderBottom:'1px solid #e5e7eb',overflowWrap:'anywhere'}},
+        h('b',null,t.platformName||t.platformId),h('p',null,'问题：'+t.question),
+        h('p',{role:'note'},'失败原因：'+(t.error||'未记录具体原因，请重试此项获取诊断。')),
+        (t.steps||[]).length?h('details',null,h('summary',null,'执行步骤'),(t.steps||[]).map((step,i)=>h('p',{key:i},String(step.at||'')+' · '+String(step.action||'')+(step.detail?' · '+String(step.detail):'')))):null))):null),
      new Date(b.createdAt).toISOString().slice(0,10),
      h('div',{style:{minWidth:'110px'}},h('div',{className:'sg-bar'},h('i',{style:{width:(b.total?Math.round(100*b.done/b.total):0)+'%'}})),h('span',{className:'sg-muted',style:{fontSize:'12px'}},b.done+'/'+b.total)),
-     h('div',null,b.failed?pill('login',b.failed+' 失败','warn'):null,b.pendingIds.length?pill('unj',b.pendingIds.length+' 待核对'):null,b.done===b.total&&b.total>0?pill('ready','已完成','check'):b.running?pill('retest','采集进行中','clock'):pill('untested','排队中')),
+     h('div',null,b.failed?pill('login',b.failed+' 失败','warn'):null,b.pendingIds.length?pill('unj',b.pendingIds.length+' 待核对'):null,b.done===b.total&&b.total>0?pill('ready','已完成','check'):b.running?pill('retest','采集进行中','clock'):b.queued?pill('untested','排队中'):pill('untested','已停止')),
      h('div',{className:'sg-row'},
       b.failed?button('重试失败',()=>perform(()=>act({type:'batch.retry',id:b.id})),false,busy,'sm'):null,
       b.running?button('停止',()=>stop(b.id),false,busy,'sm'):(b.queued?button('开始采集',()=>startQueue(b.id),false,busy,'sm'):null),
       button('看证据',()=>{setFilter({cbatch:b.id});setLastEvidence([]);setEvEntity('');setEvQuery('');setAnalysisTab('records');go('evidence');},false,!b.recordIds.length,'sm'),
-      button('生成报告',()=>{setSelBatches([b.id]);setRepKind('geo');go('reports');},false,!b.recordIds.length,'sm'))])):empty('还没有采集任务。'),
+      button('生成报告',()=>{setSelBatches([b.id]);setRepKind('geo');go('reports');},false,!b.recordIds.length,'sm'),button('删除任务',()=>perform(async()=>{await act({type:'batch.delete',id:b.id});setMessage('已删除采集任务，证据和报告保留；可在下方「已删除任务」恢复。');}),false,busy||!!b.running||!state.features?.batchDelete,'sm'))])):empty('还没有采集任务。'),
+    h('details',{className:'sg-dt'},h('summary',null,'已删除任务（'+(state.batches||[]).filter(b=>b.deletedAt).length+'）'),
+     (state.batches||[]).filter(b=>b.deletedAt).map(b=>h('div',{className:'sg-row',key:b.id},h('span',null,b.name),button('恢复任务',()=>perform(()=>act({type:'batch.restore',id:b.id})),false,busy||!state.features?.batchDelete,'sm')))),
     h('details',{className:'sg-dt'},h('summary',null,'定时任务'),(state.schedules||[]).length?table(['任务','频率','下次运行','上次运行','状态','操作'],(state.schedules||[]).map(sch=>[sch.name,(sch.freq==='weekly'?'每周'+'日一二三四五六'[sch.weekday??1]:'每天')+' '+(sch.time||'09:00'),sch.nextRunAt?new Date(sch.nextRunAt).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'—',(sch.lastRunAt?sch.lastRunAt.slice(5,16).replace('T',' '):'未运行')+(sch.lastError?' · '+sch.lastError:''),sch.enabled?'启用中':'已停用',h('span',{className:'sg-toolbar',style:{margin:0}},button('立即运行',()=>perform(async()=>{const r=await call('schedule-run',{id:sch.id});setMessage(r.error?'运行失败：'+r.error:'已创建采集批次并开始采集。');await refresh();}),false,busy,'sm'),button(sch.enabled?'停用':'启用',()=>perform(()=>act({type:'schedule.toggle',id:sch.id})),false,busy,'sm'),button('删除',()=>perform(()=>act({type:'schedule.delete',id:sch.id})),false,busy,'sm'))])):h('p',{className:'sg-note'},'还没有定时任务。在上方「运行」里选每天或每周即可保存。')));
    const previewPanels=previews.map(p=>panel('预览：'+p.name,
     h('p',{className:'sg-note'},p.totalRows+' 条，预览前 '+p.rows.length+' 条。导入日期不会替代采样日期。'),
@@ -1631,7 +1952,7 @@ function createApplication(React,logic){
      credsPanel,
      panel('执行模型',h('p',{className:'sg-note'},'复用 DSH 模型配置，不需要单独填 Key。深入分析、推荐问句与报告追问都使用这里选的模型。'),executionSettings())));
   }
-  return h('div',{className:'sg-app'+(view==='board'?' sg-board':'' )},h('style',null,SG_CSS+SG_CSS2),
+  return h('div',{className:'sg-responsive'},h('div',{className:'sg-app'+(view==='board'?' sg-board':'' )},h('style',null,SG_CSS+SG_CSS2),
    h('aside',{className:'sg-side'},
     h('div',{className:'sg-brand'},h('b',null,'SEO/GEO 工作台'),h('small',null,'DSH Desktop')),
     h('nav',{className:'sg-nav','aria-label':'工作台导航'},tabs.map(([id,t])=>h('button',{key:id,'aria-label':t,'aria-current':view===id?'page':null,onClick:()=>go(id)},icon(id),h('span',null,t),id==='action'&&badge?h('span',{className:'sg-badge'},badge):null))),
@@ -1641,7 +1962,7 @@ function createApplication(React,logic){
     message&&h('div',{className:'sg-alert',role:'status'},message),
     busy&&h('p',{className:'sg-muted',role:'status'},'正在处理，请稍候…'),
     content,
-    progress&&panel('DSH 执行记录',h('small',null,progress.id),h('pre',{className:'sg-pre'},progress.text))));
+    progress&&panel('DSH 执行记录',h('small',null,progress.id),h('pre',{className:'sg-pre'},progress.text)))));
  }
 
  return {App,call};
@@ -1673,6 +1994,12 @@ function WorkbenchPanel({runtime,conversation,active=true}){
    h('div',{'aria-label':'报告原生对话',hidden:!state.chat,style:{display:state.chat?'flex':'none',flex:'1 1 38%',minWidth:0,minHeight:0,overflow:'hidden',borderLeft:'1px solid #d9e0e3',flexDirection:'column'}},active?conversation:null)));
 }
 const SG_CONTAINER_CSS=`
+.sg-social-layout{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:18px 0;align-items:stretch}.sg-social-layout .sg-card{min-width:0;overflow:auto}.sg-social-empty{padding:32px 18px;border:1px dashed #d9e2ef;border-radius:8px;background:#f8faff;color:#637590;text-align:center;line-height:1.7}.sg-social-empty b{color:#253d66}.sg-social-item{padding:13px 0;border-bottom:1px solid #e9eef5}.sg-social-item a{color:#214dc0;font-weight:600;line-height:1.5}.sg-social-platform{display:inline-block;background:#edf2ff;color:#4062c6;border-radius:4px;padding:3px 6px;margin-right:8px;font-size:11px}.sg-social-layout .sg-card{padding:18px}.sg-social-layout .sg-card-head{margin-bottom:12px}.sg-social-layout table{font-size:12px}.sg-social-layout th,.sg-social-layout td{padding:10px 6px}.sg-social-layout .sg-note{line-height:1.5}@container (width <= 1100px){.sg-social-layout{grid-template-columns:1fr}}
+
+.sg-demand-section{margin:26px 0;min-width:0}.sg-demand-section-title{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:16px}.sg-demand-section-title h2{font-size:19px;margin:0 0 4px;color:#1b2a44}.sg-demand-section-title p,.sg-demand-caption{font-size:12px;color:#8390a4;margin:0}.sg-demand-layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr);gap:20px;align-items:start}.sg-demand-search{display:grid;gap:20px;min-width:0}.sg-demand-card{background:#fff;border:1px solid #e2e8f1;border-radius:14px;padding:22px;min-width:0;box-shadow:0 3px 12px #18375d04}.sg-demand-head{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:20px}.sg-demand-eyebrow{font-size:10px;font-weight:700;letter-spacing:1.5px;color:#7187ac}.sg-demand-head h3{font-size:17px;line-height:1.4;color:#1d2c44;margin:5px 0 4px}.sg-demand-head p{font-size:12px;color:#8490a3;margin:0}.sg-demand-date>span{display:block;white-space:nowrap}.sg-demand-date{font-size:11px;color:#78869c;max-width:130px;text-align:right;line-height:1.6}.sg-demand-row{display:grid;grid-template-columns:minmax(100px,1fr) 70px 70px 65px 82px;gap:10px;align-items:center;padding:16px 0;border-bottom:1px solid #edf0f5;font-size:13px;line-height:1.5;color:#34435d;font-variant-numeric:tabular-nums}.sg-demand-row>span{text-align:right;white-space:nowrap}.sg-demand-row strong{font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;min-width:0;color:#263851}.sg-demand-table-head{padding:11px 0;color:#8995a7;font-size:11px;background:transparent}.sg-demand-table-head>span:first-child{text-align:left}.sg-demand-spark{width:82px;height:25px;display:block}.sg-demand-table-head .sg-demand-spark{height:auto;text-align:right}.sg-demand-row:last-child{border-bottom:0}.sg-demand-delta{font-size:12px;border-radius:5px;padding:3px 5px;justify-self:end}.sg-demand-delta.up{background:#eaf5f0;color:#287958}.sg-demand-delta.down{background:#f5f0eb;color:#9c724c}.sg-demand-delta.flat{color:#8390a3}.sg-demand-note{border-top:1px solid #edf0f5;margin-top:8px;padding-top:13px;font-size:11px;color:#8995a7}.sg-demand-note summary{cursor:pointer}.sg-demand-note p{line-height:1.8;margin:8px 0 0}.sg-demand-bing .sg-demand-row{grid-template-columns:minmax(105px,1fr) 90px 90px 76px}.sg-demand-key{min-width:0}.sg-demand-key strong{white-space:normal;overflow:visible;text-overflow:clip;word-break:normal;overflow-wrap:normal}.sg-demand-key small{display:block;color:#96a0b0;font-size:10px;margin-top:3px;white-space:nowrap}.sg-demand-refresh{border:1px solid #dbe4f3;background:#f7faff;color:#4769a4;border-radius:7px;padding:8px 12px;font-size:12px;white-space:nowrap;cursor:pointer}.sg-demand-refresh:hover{background:#edf3ff}.sg-demand-refresh:disabled{opacity:.55;cursor:wait}.sg-demand-refresh:focus-visible,.sg-signal-title:focus-visible,.sg-signal-more summary:focus-visible{outline:2px solid #5178e8;outline-offset:3px}.sg-demand-footer{font-size:11px;color:#8d99ab;margin-top:12px}.sg-demand-count{font-size:11px;white-space:nowrap;background:#f1f4fa;color:#64748b;border-radius:20px;padding:4px 10px}.sg-demand-social .sg-demand-head{margin-bottom:8px}.sg-demand-social-date{font-size:11px;color:#96a0b0;margin:0 0 8px}.sg-signal-story{padding:19px 0;border-bottom:1px solid #edf0f5}.sg-signal-story-meta{display:flex;gap:9px;align-items:center;color:#929dae;font-size:10px;margin-bottom:8px;line-height:1.5}.sg-signal-story-meta>span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:50%}.sg-signal-story-meta time{margin-left:auto;white-space:nowrap}.sg-signal-badge{color:#5377b5;background:#eef4ff;border-radius:4px;padding:2px 6px;white-space:nowrap}.sg-signal-title{display:block;color:#293e61!important;font-size:14px;font-weight:600!important;line-height:1.65;text-decoration:none!important;overflow-wrap:anywhere}.sg-signal-title:hover{color:#466fcd!important;text-decoration:underline!important}.sg-signal-title span{font-size:12px;color:#8ca0c2}.sg-signal-reason{font-size:12px;line-height:1.8;color:#8490a2;margin:8px 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.sg-signal-metrics{font-size:11px;color:#8b98ac;margin-top:9px}.sg-signal-metrics summary,.sg-signal-more>summary{cursor:pointer}.sg-signal-metrics p{line-height:1.8;color:#65758e;margin:7px 0}.sg-signal-more>summary{padding:15px 0;font-size:12px;color:#5676ac;list-style:none;text-align:center}.sg-demand-empty{padding:24px 0;color:#8a96a8;font-size:13px}
+@container (width <= 1050px){.sg-demand-layout{grid-template-columns:1fr}.sg-demand-social{max-width:none}.sg-demand-caption{display:none}.sg-demand-row{grid-template-columns:minmax(110px,1fr) 80px 80px 75px 100px}.sg-demand-spark{width:100px}}
+@container (width <= 600px){.sg-demand-card{padding:16px}.sg-demand-section-title{align-items:start}.sg-demand-row{grid-template-columns:minmax(88px,1fr) 58px 58px 57px;gap:6px;font-size:11px}.sg-demand-row .sg-demand-spark{display:none}.sg-demand-table-head{font-size:9px}.sg-demand-date{max-width:100px;font-size:10px}.sg-demand-bing .sg-demand-row{grid-template-columns:minmax(88px,1fr) 70px 70px 57px;gap:5px}.sg-demand-head h3{font-size:16px}.sg-demand-delta{font-size:10px;padding:3px}.sg-demand-refresh{padding:7px 9px;font-size:11px}}
+
 .sg-side{min-height:0;overflow:auto}
 @container (width <= 900px){
  .sg-app{grid-template-columns:150px minmax(0,1fr)}

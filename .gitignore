@@ -18,3 +18,5 @@ deployment.json
 
 # 常规依赖目录（本仓库使用 vendor/ 固定开发依赖）
 node_modules/
+
+.seo-cache/

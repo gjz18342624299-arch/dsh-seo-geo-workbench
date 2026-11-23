@@ -55,6 +55,7 @@ export class ChromePage {
  async submit(question){return this.command('submit',{question});}
  async extract(question){return this.command('extract',{question});}
  async harvestCitations(){return this.command('harvest-citations',{});}
+ async harvestDoubaoSources(){return this.command('harvest-doubao-sources',{});}
  async close(){return this.command('close');}
  url(){return this.currentUrl;}
  locator(selector){return this.target({selector});}

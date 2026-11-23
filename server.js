@@ -1,7 +1,7 @@
 import {readFile,stat} from 'node:fs/promises';
 import {join,isAbsolute} from 'node:path';
 import {analyse,publicUrl} from './analysis.js';
-import {ensureBingDailyData,syncBing,syncCloudflare,syncGsc} from './syncers.js';
+import {ensureBingDailyData,syncBingDemand,syncBing,syncBingKeywordDetails,syncCloudflare,syncGsc} from './syncers.js';
 // 动作记录「粘贴链接自动抓标题」：公网 HTTPS 校验后抓取，8 秒超时、只读前 64KB，提取 <title>；任何失败都返回空串而不报错。
 async function fetchTitle(value){
  try{
@@ -32,7 +32,13 @@ export function createHandler(store,collector,assets,configureSession,judge,ques
    if(req.method!=='POST'||req.headers['x-dsh-monitor']!=='1')return send(403,{error:'请求缺少本机工作台标识'});
    let body='',size=0;for await(const chunk of req){size+=chunk.length;if(size>12*1024*1024)throw Error('请求过大');body+=chunk;}const a=JSON.parse(body||'{}');
    const op=pathname.split('/').at(-1);let value;
-   if(op==='state'){const s=await store.read();s.keywordDailySync=ensureBingDailyData(store,s);s.credStatus={bingApiKey:!!s.credentials?.bingApiKey,bingSiteUrl:!!s.credentials?.bingSiteUrl,cfToken:!!s.credentials?.cfToken,cfZoneId:!!s.credentials?.cfZoneId,gscJson:!!s.credentials?.gscJson,gscSiteUrl:!!s.credentials?.gscSiteUrl};delete s.credentials;delete s.brandSpaces;value=s;}
+   if(op==='state'){const s=await store.read();s.features={...s.features,batchDelete:true};s.keywordDailySync=ensureBingDailyData(store,s);s.credStatus={bingApiKey:!!s.credentials?.bingApiKey,bingSiteUrl:!!s.credentials?.bingSiteUrl,cfToken:!!s.credentials?.cfToken,cfZoneId:!!s.credentials?.cfZoneId,gscJson:!!s.credentials?.gscJson,gscSiteUrl:!!s.credentials?.gscSiteUrl};delete s.credentials;delete s.brandSpaces;value=s;}
+   else if(op==='social-import'){
+    if(!Array.isArray(a.items)||a.items.length>100)throw Error('内容列表无效');
+    const allowed={bilibili:['bilibili.com','www.bilibili.com'],wechat:['mp.weixin.qq.com'],xiaohongshu:['www.xiaohongshu.com','xiaohongshu.com','xhslink.com'],douyin:['www.douyin.com','douyin.com','v.douyin.com'],x:['x.com','twitter.com','www.x.com','www.twitter.com']};
+    const items=a.items.map(x=>{const platform=String(x.platform||'').toLowerCase();let u;try{u=new URL(x.url)}catch{throw Error('内容链接无效')}if(u.protocol!=='https:'||u.username||u.password||!allowed[platform]?.includes(u.hostname))throw Error('内容链接与平台不匹配');u.hash='';const title=String(x.title||'').trim().slice(0,200);if(!title)throw Error('内容标题不能为空');return {platform,url:u.href,title,author:String(x.author||'').trim().slice(0,100),publishedAt:String(x.publishedAt||'').slice(0,40),metrics:String(x.metrics||'').trim().slice(0,200),reason:String(x.reason||'').trim().slice(0,300),collectedAt:new Date().toISOString()};});
+    value=await store.mutate(s=>{s.socialItems||=[];const existing=new Map(s.socialItems.map(x=>[x.url,x]));for(const item of items)existing.set(item.url,{...existing.get(item.url),...item});s.socialItems=[...existing.values()].sort((a,b)=>b.collectedAt.localeCompare(a.collectedAt)).slice(0,500);s.socialUpdatedAt=new Date().toISOString();return {added:items.length,total:s.socialItems.length};});
+   }
    else if(op==='workspace-directory'){value={exists:typeof a.path==='string'&&isAbsolute(a.path)&&await stat(a.path).then(x=>x.isDirectory(),()=>false)};}
    else if(op==='question-start'){if(!questions)throw Error('当前环境不支持后台生成');value=await questions.start(a);}
    else if(op==='configure-session'){if(!configureSession)throw Error('请在 DSH 内配置执行会话');value=await configureSession(a);}
@@ -44,11 +50,13 @@ export function createHandler(store,collector,assets,configureSession,judge,ques
    else if(op==='schedule-run'){value=await store.launchSchedule(a.id);if(value.batchId)collector.startBatch(value.batchId).catch(async e=>{await store.mutate(v=>{const x=(v.schedules||[]).find(x=>x.id===a.id);if(x)x.lastError='启动采集失败：'+String(e.message||e).slice(0,200);}).catch(()=>{});});}
    else if(op==='runner-status')value=collector.status();
    else if(op==='creds-save')value=await store.saveCreds(a);
+   else if(op==='bing-demand-sync')value=await syncBingDemand(store,a);
    else if(op==='bing-sync')value=await syncBing(store);
+   else if(op==='bing-keyword-details')value=await syncBingKeywordDetails(store,a);
    else if(op==='cf-sync')value=await syncCloudflare(store);
     else if(op==='gsc-sync')value=await syncGsc(store);
-    else if(op==='platform-test'){const s=await store.read();const p=s.platforms.find(p=>p.id===a.id);if(!p)throw Error('平台不存在');if(!p.enabled)throw Error('平台已停用，请先启用');if(collector.status().batchIds.length)throw Error('正在批量采集，请先停止后再自检');value=await collector.testPlatform(p);}
-   else if(op==='action'){if(a?.type==='action.retest.cancel'){const s=await store.read(),batchId=s.actionStates?.[a.key]?.retestBatchId;if(batchId)await collector.stopBatch(batchId);}value=await store.action(a);if(/^sample\.(verify|verifyMany|entityAuto)$/.test(a?.type||''))judge?.kick();}
+    else if(op==='platform-test'){const s=await store.read();const p=s.platforms.find(p=>p.id===a.id);if(!p)throw Error('平台不存在');if(!p.enabled)throw Error('平台已停用，请先启用');if(collector.status().batchIds.length)throw Error('正在批量采集，请先停止后再自检');value=await collector.testPlatform(p,{question:a.question});}
+   else if(op==='action'){if(['batch.delete','batch.singleRun','batch.platform.remove'].includes(a?.type)&&collector.status().batchIds.includes(a.id))throw Error('请先停止采集，等待当前批次结束后再删除任务');if(a?.type==='action.retest.cancel'){const s=await store.read(),batchId=s.actionStates?.[a.key]?.retestBatchId;if(batchId)await collector.stopBatch(batchId);}value=await store.action(a);if(/^sample\.(verify|verifyMany|entityAuto)$/.test(a?.type||''))judge?.kick();}
     else if(op==='entity-judge-status')value=judge?judge.status():{disabled:true};
     else if(op==='entity-judge-run'){if(!judge)throw Error('主体判定服务未启用');value=await judge.run();}
    else if(op==='fetch-title')value=await fetchTitle(a.url);

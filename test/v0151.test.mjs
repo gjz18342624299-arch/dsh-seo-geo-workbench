@@ -74,7 +74,7 @@ test('board platform filters preserve SEO traffic and rates use the same denomin
  const changes=[["[boardPlatform,setBoardPlatform]=useState('')","[boardPlatform,setBoardPlatform]=useState('Gemini')"],["[selectedWeek,setSelectedWeek]=useState('')","[selectedWeek,setSelectedWeek]=useState('2026-09-28')"]];
  const geo=textOf(render('board',s,changes));assert.match(geo,/AI 常引用的网站/);assert.match(geo,/AI 在说谁/);assert.doesNotMatch(geo,/Traffic witness/);assert.doesNotMatch(geo,/164%/);
  const seo=textOf(render('board',s,[...changes,["[boardMode,setBoardMode]=useState('geo')","[boardMode,setBoardMode]=useState('seo')"]]));
- assert.match(seo,/Traffic witness/);assert.match(seo,/87654 次/);assert.match(seo,/搜索词表现/);assert.doesNotMatch(seo,/AI 常引用的网站/);
+ assert.match(seo,/Traffic witness/);assert.match(seo,/87,654 PV/);assert.match(seo,/搜索词表现/);assert.doesNotMatch(seo,/AI 常引用的网站/);
 });
 
 test('action page follows latest report, renumbers open work and retains completed work',()=>{
@@ -129,3 +129,24 @@ test('loading a saved SEO report preview shows the narrative document for its ba
  const closed=render('reports',s,[["[openHist,setOpenHist]=useState(null)","[openHist,setOpenHist]=useState('seo-base')"],["[seoDocument,setSeoDocument]=useState(null)","[seoDocument,setSeoDocument]=useState(globalThis.fixture._seoDoc)"]]);
  assert.ok(!nodes(closed).some(n=>n.type==='iframe'&&n.props.title==='SEO报告预览'),'a narrative of another report must not leak into this row');
 });
+
+test('action navigation badge equals pending tab groups, not failed sample count',()=>{
+ const s=fixture();s.records=[];s.tasks=[...Array.from({length:11},(_,i)=>({id:'f'+i,batchId:'old',status:'failed',platformName:'Kimi'})),...Array.from({length:15},(_,i)=>({id:'q'+i,batchId:'new',status:'queued'}))];
+ const badge=tree=>nodes(tree).find(n=>n.props?.className==='sg-badge');
+ const tree=render('action',s);assert.equal(textOf(badge(tree)),'2');assert.ok(nodes(tree).some(n=>n.props?.role==='tab'&&textOf(n)==='待办 2'));
+ assert.equal(textOf(badge(render('board',s))),'2');
+ s.tasks.forEach(t=>t.status='paused');const cleared=render('action',s);assert.equal(badge(cleared),undefined);assert.ok(nodes(cleared).some(n=>n.props?.role==='tab'&&textOf(n)==='待办 0'));
+});
+
+test('collection failure details show platform, question, error and steps with deletion controls',()=>{
+ const s=fixture();s.batches=[{id:'probe',name:'试采',createdAt:Date.now(),questions:['官网在哪？'],platformIds:['deepseek'],repeat:1}];
+ s.tasks=[{id:'failure',batchId:'probe',status:'needs_login',platformName:'DeepSeek',question:'官网在哪？',error:'平台未登录或会话已过期',steps:[{at:'2026-10-19T02:27:40Z',action:'open'}]}];
+ const t=textOf(render('collect',s));assert.match(t,/展开失败明细（1）/);assert.match(t,/DeepSeek/);assert.match(t,/官网在哪/);assert.match(t,/平台未登录或会话已过期/);assert.match(t,/执行步骤/);assert.match(t,/删除任务/);
+ s.batches[0].deletedAt='now';s.tasks[0].status='paused';const archived=textOf(render('collect',s));assert.doesNotMatch(archived,/展开失败明细/);assert.match(archived,/已删除任务（1）/);assert.match(archived,/恢复任务/);
+});
+
+test('collection start errors appear beside controls with a connection settings action',()=>{
+ const tree=render('collect',fixture(),[["[collectionFeedback,setCollectionFeedback]=useState('')","[collectionFeedback,setCollectionFeedback]=useState('采集未启动：浏览器扩展未连接。')"]]);
+ const alerts=nodes(tree).filter(n=>n.props?.role==='alert');assert.ok(alerts.some(n=>textOf(n).includes('浏览器扩展未连接')));assert.ok(nodes(tree).some(n=>n.type==='button'&&textOf(n)==='前往连接设置'));
+});
+

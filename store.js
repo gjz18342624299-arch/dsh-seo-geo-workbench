@@ -5,7 +5,7 @@ import {mkdir,readFile,writeFile,rename,stat,readdir,rm} from 'node:fs/promises'
 import {join,basename,extname,resolve} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {seoCatalog,seoScope,createSeoSnapshot,seoHtml,seoCsv,seoAnalysisPrompt,sourceOf,siteOf} from './seo-reports.js';
-import {initialState,isOfficialCitation,publicUrl,normalizeSearchRecord,mappingFor,parseCSV,normalizeRows,recordKey,analyse,isOursSignal,autoJudgeEntity,isRivalCitation,canonicalUrl,githubRepo,OFFICIAL_REPO_ORG,DEFAULT_ENTITY_RIVALS,activityFor} from './analysis.js';
+import {initialState,isOfficialCitation,publicUrl,normalizeSearchRecord,mappingFor,parseCSV,parseBingPortalCSV,normalizeRows,recordKey,analyse,isOursSignal,autoJudgeEntity,isRivalCitation,canonicalUrl,githubRepo,OFFICIAL_REPO_ORG,DEFAULT_ENTITY_RIVALS,activityFor} from './analysis.js';
 // 深入分析选择（报告内嵌与 deep-status 共用同一套规则，输出规范 §5）：
 // 只取"综合版"（kind='geo' 优先，老数据无 kind 时回退六章节格式），报告对话/SEO 分析不进；
 // 范围匹配：分析覆盖记录至少一半落在报告范围内且至少 1 条；
@@ -40,7 +40,7 @@ function batchSpec(s,a){
   const ps=s.platforms.filter(p=>p.enabled&&(a.platformIds||[]).includes(p.id));
   const questions=(Array.isArray(a.questions)?a.questions:String(a.question||'').split(/\r?\n/)).map(x=>String(x).trim()).filter(Boolean);
   if(!ps.length||!questions.length)throw Error('请选择平台并填写至少一个问题');
-  if(questions.length>30)throw Error('一个采集任务最多 30 个问题');
+
   const count=Number(a.repeat);
   if(!Number.isInteger(count)||count<1||count>5)throw Error('重复次数应为 1-5');
   return {ps,questions,count};
@@ -192,7 +192,7 @@ export class Store {
       const book=XLSX.read(bytes,{type:'buffer',cellDates:true});sheets=book.SheetNames;
       sheet=sheets.includes(sheet)?sheet:sheets[0];
       rows=XLSX.utils.sheet_to_json(book.Sheets[sheet],{defval:'',raw:false});
-    }else if(['.csv','.tsv'].includes(ext))rows=parseCSV(bytes.toString('utf8'));
+    }else if(['.csv','.tsv'].includes(ext))rows=/KeywordReport/i.test(filename)&&ext==='.csv'?parseBingPortalCSV(bytes.toString('utf8')):parseCSV(bytes.toString('utf8'));
     else if(ext==='.json'){const v=JSON.parse(bytes.toString('utf8'));rows=Array.isArray(v)?v:(v.records||v.rows||v.data);if(!Array.isArray(rows)||rows.some(r=>!r||typeof r!=='object'||Array.isArray(r)))throw Error('JSON 需要对象数组，或 records/rows/data 数组');}
     else if(['.txt','.md'].includes(ext))rows=[{正文:bytes.toString('utf8')}];
     else throw Error('当前支持 Excel、CSV、TSV、JSON、TXT、Markdown；PDF/Word/图片解析尚未接入');
@@ -307,7 +307,40 @@ export class Store {
       }else if(a.type==='schedule.delete'){const i=s.schedules.findIndex(x=>x.id===a.id);if(i<0)throw Error('定时任务不存在');s.schedules.splice(i,1);}
       else if(a.type==='schedule.toggle'){const sch=s.schedules.find(x=>x.id===a.id);if(!sch)throw Error('定时任务不存在');sch.enabled=!sch.enabled;if(sch.enabled){sch.nextRunAt=nextRunAtFor(sch);sch.lastError='';}}
       else if(a.type==='task.pause'||a.type==='task.retry'||a.type==='task.fail'){const t=s.tasks.find(t=>t.id===a.id);if(!t)throw Error('任务不存在');if(t.status==='completed')throw Error('已完成任务不能重跑，请新建轮次');t.status=a.type==='task.pause'?'paused':a.type==='task.retry'?'queued':'failed';t.error=a.type==='task.fail'?String(a.error||'采集执行失败').slice(0,2000):'';if(a.type==='task.retry'){t.startedAt=null;t.finishedAt=null;t.steps=[];delete t.sampleId;}}
-      else if(a.type==='batch.retry'){const items=s.tasks.filter(t=>t.batchId===a.id&&!['completed','needs_review','queued','running'].includes(t.status));if(!items.length)throw Error('此任务没有可重试的采样项');for(const t of items){t.status='queued';t.error='';t.startedAt=null;t.finishedAt=null;t.steps=[];delete t.sampleId;}}
+      else if(a.type==='batch.retry'){if(s.batches.find(b=>b.id===a.id)?.deletedAt)throw Error('请先恢复已删除任务');const items=s.tasks.filter(t=>t.batchId===a.id&&!['completed','needs_review','queued','running'].includes(t.status));if(!items.length)throw Error('此任务没有可重试的采样项');for(const t of items){t.status='queued';t.error='';t.startedAt=null;t.finishedAt=null;t.steps=[];delete t.sampleId;}}
+      else if(a.type==='batch.platform.remove'){
+        const batch=s.batches.find(b=>b.id===a.id);if(!batch)throw Error('采集任务不存在');
+        if(s.tasks.some(t=>t.batchId===batch.id&&t.status==='running'))throw Error('请先停止当前采集');
+        const ids=new Set(a.platformIds||[]);const removed=s.tasks.filter(t=>t.batchId===batch.id&&ids.has(t.platformId));
+        s.excludedSamplingTasks||=[];s.excludedSamplingTasks.push(...removed.map(t=>({...t,excludedAt:new Date().toISOString(),excludedReason:'用户移出当前任务'})));
+        s.tasks=s.tasks.filter(t=>!removed.some(r=>r.id===t.id));batch.platformIds=batch.platformIds.filter(id=>!ids.has(id));return {removed:removed.length,platformIds:batch.platformIds};
+      }
+      else if(a.type==='batch.singleRun'){
+        const batch=s.batches.find(b=>b.id===a.id);if(!batch)throw Error('采集任务不存在');
+        const tasks=s.tasks.filter(t=>t.batchId===batch.id);if(tasks.some(t=>t.status==='running'))throw Error('请先停止当前采集');
+        const groups=new Map();for(const t of tasks){const k=JSON.stringify([t.platformId,t.question]);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(t);}
+        const archive=s.excludedSamplingTasks||[];const excluded=new Set();
+        for(const rows of groups.values()){
+          const keep=rows.find(t=>['completed','needs_review'].includes(t.status))||rows.find(t=>t.repeatIndex===1)||rows[0];
+          for(const t of rows)if(t!==keep){archive.push({...t,excludedAt:new Date().toISOString(),excludedReason:'每题只测一次'});excluded.add(t.id);}
+          keep.repeatIndex=1;
+        }
+        s.excludedSamplingTasks=archive;s.tasks=s.tasks.filter(t=>!excluded.has(t.id));batch.repeat=1;batch.singleRunAdjustedAt=new Date().toISOString();return {excluded:excluded.size,total:groups.size};
+      }
+      else if(a.type==='batch.delete'||a.type==='batch.restore'){
+        const batch=s.batches.find(b=>b.id===a.id);if(!batch)throw Error('采集任务不存在');
+        const tasks=s.tasks.filter(t=>t.batchId===batch.id);
+        if(tasks.some(t=>t.status==='running'))throw Error('请先停止采集，等待当前采样结束后再删除任务');
+        if(a.type==='batch.delete'){
+          if(batch.deletedAt)return;
+          batch.deletedAt=new Date().toISOString();
+          for(const t of tasks){t.statusBeforeDelete=t.status;t.status='paused';}
+        }else{
+          if(!batch.deletedAt)return;
+          delete batch.deletedAt;
+          for(const t of tasks){if(t.statusBeforeDelete)t.status=t.statusBeforeDelete;delete t.statusBeforeDelete;}
+        }
+      }
       else if(a.type==='report.save'){if(!a.text?.trim())throw Error('没有分析结果');s.reports.push({id:randomUUID(),createdAt:new Date().toISOString(),question:a.question||'',text:a.text,recordIds:a.recordIds||[],sessionId:a.sessionId||'',kind:a.kind||'model',parentId:a.parentId||''});}
       else if(a.type==='sample.verify'){const r=s.records.find(r=>r.id===a.id&&r.source==='official_web');if(!r)throw Error('样本不存在');if(!r.answer?.trim()||!r.question||!r.date||!r.sourceUrl||!r.screenshotPath||(await stat(r.screenshotPath)).size===0)throw Error('证据不完整');r.eligible=true;r.reviewedAt=new Date().toISOString();const t=s.tasks.find(t=>t.id===r.taskId);if(t)t.status='completed';const p=s.platforms.find(p=>p.id===r.platformId);if(p){p.status='ready';p.lastCheckedAt=Date.now();}}
       else if(a.type==='sample.invalidate'){const ids=new Set(a.ids||[]),records=s.records.filter(r=>ids.has(r.id)&&r.source==='official_web');if(!records.length)throw Error('没有可标记的采集证据');for(const r of records){r.eligible=false;r.invalidatedAt=new Date().toISOString();r.issues=[...(r.issues||[]),String(a.reason||'证据复核未通过')];const t=s.tasks.find(t=>t.id===r.taskId);if(t){t.status='failed';t.error=String(a.reason||'证据复核未通过');delete t.sampleId;}}}
@@ -346,7 +379,7 @@ export class Store {
       else if(a.type==='action.retest'){
         const key=String(a.key||'');if(!/^[\w-]{1,60}$/.test(key))throw Error('行动标识无效');
         const cancelled=new Set(Object.values(s.actionStates||{}).map(row=>row.cancelledRetestBatchId).filter(Boolean));
-        const base=a.batchId?(s.batches||[]).find(b=>b.id===a.batchId&&!cancelled.has(b.id)):(s.batches||[]).slice().reverse().find(b=>!cancelled.has(b.id)&&(s.tasks||[]).some(t=>t.batchId===b.id));
+        const base=a.batchId?(s.batches||[]).find(b=>b.id===a.batchId&&!b.deletedAt&&!cancelled.has(b.id)):(s.batches||[]).slice().reverse().find(b=>!b.deletedAt&&!cancelled.has(b.id)&&(s.tasks||[]).some(t=>t.batchId===b.id));
         if(!base)throw Error('还没有可复测的采集批次');
         const r=createBatch(s,{name:base.name,questions:base.questions,platformIds:base.platformIds,group:base.group,mode:base.mode,repeat:base.repeat},'复测 · ');
         s.actionStates[key]={status:'retest',baseBatchId:base.id,retestBatchId:r.batchId,startedAt:new Date().toISOString()};
@@ -407,12 +440,14 @@ export class Store {
     const firstCnt=ranks.filter(x=>x===1).length,top3Cnt=ranks.filter(x=>x<=3).length;
     const intent=q=>{q=q||'';if(/替代/.test(q))return '替代品攻防';if(brandQ.test(q))return /区别|对比|还是|vs/i.test(q)?'竞品对比':'品牌认知';if(/推荐|有哪些/.test(q))return '品类推荐';return '品类场景';};
     const intentRows=[...new Set(geo.map(r=>intent(r.question)))].map(it=>{const g=geo.filter(r=>intent(r.question)===it);const h=g.filter(isOursE);const rk=h.map(rankOf).filter(x=>x);return '<tr><td>'+esc(it)+'</td><td class="n">'+g.length+'</td><td class="n">'+h.length+'</td><td class="n">'+pct(h.length,g.length)+'</td><td class="n">'+rk.filter(x=>x===1).length+'</td><td class="n">'+rk.filter(x=>x<=3).length+'</td><td class="n">'+g.filter(citesOfficial).length+'</td></tr>';}).join('');
-    const ownHits=geo.filter(r=>isOursSignal(r,s.brand)).length;
+    const ownRecords=geo.filter(isOursE);
+    const ownHits=ownRecords.length;
+    const ownAudit='<details><summary>展开本品归属依据 · '+ownHits+' 条</summary><p class="legend">仅计明确归属我方；混合回答和证据不足单列，不计入。人工确认优先；自动判定必须能在原始回答中找到依据。</p><table><tr><th>样本ID / 平台</th><th>问题</th><th>归属依据</th></tr>'+ownRecords.map(r=>'<tr><td>'+esc(r.id.slice(0,8))+' / '+esc(r.platform)+'</td><td>'+esc(r.question)+'</td><td>'+esc((r.entitySignals||[]).join('；')||'人工确认')+'</td></tr>').join('')+'</table></details>';
     const rankBarsData=[[ (s.brand.name||'本品')+'（本品）',ownHits,1]].concat((a.competitors||[]).map(c=>[c.name,c.total,0])).sort((x,y)=>y[1]-x[1]);
     const maxBar=Math.max.apply(null,rankBarsData.map(b=>b[1]).concat([1]));
     const rankBars=rankBarsData.map(b=>'<tr><td class="rowlabel">'+(b[2]?'<b>'+esc(b[0])+'</b>':esc(b[0]))+'</td><td><div class="bar"><div class="fill'+(b[2]?' hl':'')+'" style="width:'+(100*b[1]/maxBar).toFixed(1)+'%"></div><span>'+b[1]+'</span></div></td></tr>').join('');
     const domMap=new Map();
-    for(const r of geo)for(const u of r.citations||[]){let hn;try{hn=new URL(u).hostname.replace(/^www\./,'');}catch(e){continue;}if(!domMap.has(hn))domMap.set(hn,{arts:new Set(),recs:new Set(),own:new Set()});const d=domMap.get(hn);d.arts.add(String(u).split('#')[0]);d.recs.add(r.id);if(nameHit(r))d.own.add(r.id);}
+    for(const r of geo)for(const u of r.citations||[]){let hn;try{hn=new URL(u).hostname.replace(/^www\./,'');}catch(e){continue;}if(!domMap.has(hn))domMap.set(hn,{arts:new Set(),recs:new Set(),own:new Set()});const d=domMap.get(hn);d.arts.add(String(u).split('#')[0]);d.recs.add(r.id);if(isOursE(r))d.own.add(r.id);}
     const srcRows=[...domMap].map(([hn,d])=>({hn,arts:d.arts.size,recs:d.recs.size,own:d.own.size})).sort((x,y)=>y.arts-x.arts).slice(0,12).map(d=>'<tr><td>'+esc(d.hn)+'</td><td class="n">'+d.arts+'</td><td class="n">'+d.recs+'</td><td class="n">'+d.own+'</td><td class="n">'+pct(d.own,d.recs)+'</td></tr>').join('');
     const removed=s.records.filter(r=>r.kind==='geo'&&r.invalidatedAt);
     const totalCollected=geo.length+removed.length;
@@ -436,8 +471,10 @@ export class Store {
       return '<section><h2>本周动作与归因</h2><p class="legend">列出报告范围内日期 ≥ 最早样本日期 − 14 天（'+esc(cutoff||'—')+' 起）的动作记录；「被引用」= 本报告范围内有效样本的正式引用（跳转链接解包后）按主机名 + 路径前缀命中动作链接的次数。</p><table><tr><th>日期</th><th>类型</th><th>渠道</th><th>动作</th><th class="n">被引用</th><th>引用样本</th></tr>'+rows+'</table></section>';
     })();
     const follows=deep?(s.reports||[]).filter(r=>r.parentId===deep.id):[];
+    const declaredOwn=deep?Number((deep.text.match(/归属我方[^\d\n]{0,6}(\d+)/)||[])[1]):NaN;
+    const staleEntityNarrative=Number.isFinite(declaredOwn)&&declaredOwn!==ent.ours;
     const one=(deep&&(deep.text.match(/一句话结论[：:]\s*([^\n]+)/)||[])[1])||'';
-    const callout=one?esc(one):(ent.ours===0&&a.mentions>0?'名字提及 '+a.mentions+' 条但主体确认我方 '+ent.ours+' 条——品牌名心智被同名项目占据，优先夺回实体归属。':'本期共 '+geo.length+' 条有效样本；先完成主体判定与深入分析，再据此排布行动。');
+    const callout=staleEntityNarrative?'归属口径已复核：明确我方 '+ent.ours+' 条，混合或混淆 '+ent.mixed+' 条；旧AI分析中的计数与结论已折叠，不作当前统计。':one?esc(one):(ent.ours===0&&a.mentions>0?'名字提及 '+a.mentions+' 条但主体确认我方 '+ent.ours+' 条——品牌名心智被同名项目占据，优先夺回实体归属。':'本期共 '+geo.length+' 条有效样本；先完成主体判定与深入分析，再据此排布行动。');
     const grade=(v,good,warn)=>v>=good?'good':v>=warn?'warn':'bad';
     const bRate=bQ.length?100*bOwn/bQ.length:0,sRate=sQ.length?100*sOwn/sQ.length:0,aRate=a.mentions?100*ent.ours/a.mentions:0,oRate=withCit.length?100*offCit/withCit.length:0,rRate=withCit.length?100*rivCit/withCit.length:0;
     const cards=[
@@ -457,7 +494,7 @@ export class Store {
     const samples=geo.slice(0,80).map(r=>{const eff=r.entityEffective||r.entity;const srcTag=r.entitySource==='auto'?(r.entity?'（规则自动·已采纳）':'（规则自动）'):r.entitySource==='auto-llm'?'（AI 自动）':r.entitySource==='manual'?'（人工）':'';return '<tr><td>'+esc(r.platform)+'</td><td>'+esc((r.question||'').slice(0,24))+'</td><td>'+esc(({ours:'我方',mixed:'混合',rival:'竞品'}[eff]||'待判定')+srcTag)+'</td><td class="n">'+(r.answer||'').length+'</td><td class="n">'+(r.citations||[]).length+(citesOfficial(r)?'★':'')+'</td><td class="muted">'+esc((r.answer||'').slice(0,90))+'…</td></tr>';}).join('');
     const fncSet=new Set(a.foundNotCited?.ids||[]);
     const fncRows=geo.filter(r=>fncSet.has(r.id)).slice(0,40).map(r=>'<tr><td>'+esc(r.platform)+'</td><td>'+esc((r.question||'').slice(0,30))+'</td><td>'+(Array.isArray(r.searchedSources)?'检索列表':'正文信号')+'</td><td class="n">'+(r.citations||[]).length+'</td><td class="muted"><span class="id">'+esc(String(r.id).slice(0,8))+'</span></td></tr>').join('');
-    const deepBody=deep?('<section class="deep-md"><div class="eyebrow">DSH 深入分析 · '+esc(deep.createdAt.slice(0,16))+' · 覆盖记录 '+(deep.recordIds||[]).length+' 条 · 落在本报告范围 '+deepHits+' 条</div>'+((deep.recordIds||[]).length!==a.selected.length||deepHits!==a.selected.length?'<p class="legend">范围提醒：深入分析与本次导出覆盖的记录不同，以下叙事供参考；总数与比例以本次执行摘要为准，不直接混用或比较增长。</p>':'')+geoNarrativeHtml(deep.text)
+    const deepBody=deep?('<section class="deep-md"><div class="eyebrow">DSH 深入分析 · '+esc(deep.createdAt.slice(0,16))+' · 覆盖记录 '+(deep.recordIds||[]).length+' 条 · 落在本报告范围 '+deepHits+' 条</div>'+((deep.recordIds||[]).length!==a.selected.length||deepHits!==a.selected.length?'<p class="legend">范围提醒：深入分析与本次导出覆盖的记录不同，以下叙事供参考；总数与比例以本次执行摘要为准，不直接混用或比较增长。</p>':'')+(staleEntityNarrative?'<p class="legend">旧AI分析曾将我方记为 '+declaredOwn+' 条，按当前严格证据口径为 '+ent.ours+' 条。以下旧文保留供追溯，不能继续作为准确归属或推荐的结论。</p><details><summary>查看旧AI分析原文（口径已过期）</summary>'+geoNarrativeHtml(deep.text)+'</details>':geoNarrativeHtml(deep.text))
       +follows.map(f=>'<div class="deep-follow"><p class="legend">追问 '+esc(f.createdAt.slice(0,16))+'：'+esc(f.question)+'</p>'+mdToHtml(f.text)+'</div>').join('')+'</section>')
       :'<section><h2>深入分析</h2><p class="muted">当前报告范围还没有匹配的深入分析：已有分析覆盖的记录与本报告范围不重叠，直接内嵌会让结论与数据对不上。请先对当前范围运行 DSH 深入分析（「GEO 分析」页，或「报告与行动」页的「对所选范围生成深入分析」按钮），再导出报告。</p></section>';
     return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(s.brand.name)} GEO 检测报告 · ${esc(dateStr)}</title><style>
@@ -524,7 +561,7 @@ ${actSection}
 ${deepBody}
 <section><h2>每题 × 平台检测矩阵</h2><p class="legend">✓ 主体确认我方 · △ 混合 · ✗ 主体为竞品 · ？名字出现但待判定 · — 未提及品牌名 · ★ 正式引用官网</p>
 <table><tr><th>问题</th>${platforms.map(p=>'<th class="c">'+esc(p)+'</th>').join('')}</tr>${matrix}</table></section>
-<section><h2>数据排名分析</h2><p class="legend">本品只统计可确认归属我方的样本：引用 ${esc(domain)}、引用已配置的官方来源、正文提供品牌归属证据，或人工主体判定为我方；竞品按名字/域名出现计数。出现不等于推荐。按意图分类诊断表的「提及 / 首位 / 前三」与执行摘要同口径（主体判定=我方）。</p><table>${rankBars}</table>\n<h3>按意图分类诊断</h3><table><tr><th>意图</th><th class="n">样本</th><th class="n">提及</th><th class="n">提及率</th><th class="n">首位</th><th class="n">前三</th><th class="n">官网引用</th></tr>${intentRows}</table></section>
+<section><h2>数据排名分析</h2><p class="legend">本品仅统计明确归属我方的样本：原始回答有 ${esc(domain)}、官方仓库或团队出品关系证据，或经人工确认；混合回答、仅同名及证据不足不计入。问句和模型判定理由不能替代回答证据。竞品按名字/域名出现计数，口径不同，不代表推荐排名。按意图分类诊断表的「提及 / 首位 / 前三」与执行摘要同口径（主体判定=我方）。</p><table>${rankBars}</table>${ownAudit}\n<h3>按意图分类诊断</h3><table><tr><th>意图</th><th class="n">样本</th><th class="n">提及</th><th class="n">提及率</th><th class="n">首位</th><th class="n">前三</th><th class="n">官网引用</th></tr>${intentRows}</table></section>
 <section><h2>高引信源平台明细</h2><p class="legend">被大模型引用作为信息来源的平台；本品引用占比 = 提及本品的被引样本 / 该域名被引样本，反映声量份额。</p><table><tr><th>信源域名</th><th class="n">引用文章数</th><th class="n">被引样本</th><th class="n">提及本品</th><th class="n">本品引用占比</th></tr>${srcRows||'<tr><td colspan="5" class="muted">本轮无正式引用</td></tr>'}</table></section>
 <section><h2>官网被检索到但未被引用</h2><p class="legend">「找到了却不引用」缺口清单：检索来源列表或回答正文触及了官网/官方仓库，但正式引用（跳转链接解包后）没有我们。检索列表证据来自扩展 best-effort 提取，覆盖 ${a.foundNotCited?.searchedCoverage.known||0}/${a.foundNotCited?.searchedCoverage.total||0} 条样本；正文信号 = 回答写明官网域名或官方仓库地址（问句自带域名的复读不计）。逐条排查：页面标题与摘要是否匹配问句意图、同名竞品页面是否排在前面、正文是否缺少可直接引用的结论句。</p>${fncRows?'<table><tr><th>平台</th><th>问题</th><th>证据来源</th><th class="n">引用数</th><th>记录</th></tr>'+fncRows+'</table>':'<p class="muted">本期没有发现此类缺口样本。</p>'}</section>
 <section><h2>判断口径</h2><p class="legend">品牌：${esc(s.brand.name)}；官网：${esc(domain)}。按当前品牌档案中的官网、官方来源及同名实体识别归属。名字出现不等于推荐；我方、混合、同名实体、未判定分开统计。人工核验优先；模型判断保留依据。报告中的我方提及与首位/前三计数仅纳入可确认归属我方的样本，名字文本命中另列。未采集或未审核不算品牌未出现。事实来自有效样本，推断需经复测；按记录 ID 回看原文和截图。品牌配置改变后的结果不得与旧口径直接比较。</p></section>

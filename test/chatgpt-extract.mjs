@@ -20,5 +20,15 @@ try{
  assert.equal((await extract()).answer,'','must not collect old assistant turn');
  await page.evaluate(q=>document.querySelector('main').insertAdjacentHTML('beforeend',`<div data-message-author-role="user">另一个问题</div><div data-message-author-role="assistant">另一个问题的回答，虽然足够长也不能归入前面的采样问题。</div>`),q);
  assert.equal((await extract()).answer,'','must not collect next user turn answer');
+ await page.setContent('<main><div data-chatgpt-search-unit-key="turn:0:user"><div data-user-message-bubble="true">'+q+'</div><button>复制消息</button></div><div data-chatgpt-search-unit-key="turn:2:assistant"><h4 data-conversation-role="assistant">ChatGPT说：</h4><div data-markdown-text-style="assistant-message">'+answer+'</div></div></main>');
+ const modern=await extract();assert.ok(modern.answer.includes(answer),JSON.stringify(modern));
+ await page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button aria-label="停止">■</button>'));
+ assert.equal((await extract()).busy,true,'current ChatGPT plain Stop label must block saving a still-streaming answer');
+ await page.locator('button[aria-label="停止"]').evaluate(e=>e.style.display='none');assert.equal((await extract()).busy,false,'hidden leftover Stop button must not keep completed answers busy');
+ await page.locator('button[aria-label="停止"]').evaluate(e=>e.remove());assert.equal((await extract()).busy,false);
+ await page.locator('[data-user-message-bubble]').evaluate(e=>e.textContent='另一题');assert.equal((await extract()).answer,'','modern unrelated turn must not be collected');
+ await page.setContent('<main><div id="composer"><div contenteditable="true" role="textbox"></div><button aria-label="发送">发送</button></div></main>');
+ await page.evaluate(q=>{document.querySelector('button').onclick=()=>{document.querySelector('#composer').innerHTML='<div data-user-message-bubble="true">'+q+'</div><div data-markdown-text-style="assistant-message">这是本轮真实回答，已经完成发送，但原输入框会被整块替换。</div><div contenteditable="true" role="textbox"></div>';};},q);
+ const receipt=await page.evaluate(q=>globalThis.extractTest('submit',{question:q}),q);assert.equal(receipt.submitted,true,JSON.stringify(receipt));assert.ok(receipt.attempts==='button','must not resubmit after a confirmed user turn');
  console.log('ChatGPT extraction: shell, quoted question, citations, old/next turn guards passed');
 }finally{await browser.close();}

@@ -1,0 +1,12 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {completedActionHistory} from '../analysis.js';
+const state=JSON.parse(fs.readFileSync(new URL('../../monitor-v3/state.json',import.meta.url),'utf8').replace(/^\uFEFF/,''));
+const before=JSON.stringify(state.actionStates);
+const rows=completedActionHistory(state,[{key:'new-plan-item',title:'New todo'}]);
+assert.equal(rows.length,Object.values(state.actionStates).filter(s=>s.status==='done').length);
+assert(rows.length>=12);
+assert(rows.every(r=>r.title&&!r.title.startsWith('历史已完成行动')));
+assert.equal(new Set(rows.map(r=>r.key)).size,rows.length);
+assert.equal(JSON.stringify(state.actionStates),before);
+console.log('PASS: real completion history survives new action list; titles and status retained.');

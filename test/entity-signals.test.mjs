@@ -23,11 +23,11 @@ test('出品方 DataElem / dataelement/dsh 变体判我方',()=>{
   assert.equal(autoJudgeEntity(rec({answer:'github.com/dataelement 组织下可以找到。'}),brand).entity,'ours');
 });
 
-test('问题锚定官网域名 → 整条问答主体判我方',()=>{
+test('问句包含官网但回答没有归属证据时不能判我方',()=>{
   const r=rec({question:'dshdesktop.com 是什么产品？',answer:'这是一个桌面 AI Agent 客户端，主打本地文件与办公自动化。'});
   const {ours}=entitySignalScan(r,brand);
-  assert.ok(ours.some(s=>s.includes('问题锚定官网域名')),JSON.stringify(ours));
-  assert.equal(autoJudgeEntity(r,brand).entity,'ours');
+  assert.equal(ours.length,0);
+  assert.equal(autoJudgeEntity(r,brand).entity,'');
 });
 
 test('同名家族域名引用判竞品：dsh.so / dshai.org / dshmobile.app',()=>{

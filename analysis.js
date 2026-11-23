@@ -1,3 +1,37 @@
+export function boardGeoTests(state,count=8,filters={}){
+ const rows=analyse(state,filters).geo,taskBatch=new Map((state.tasks||[]).map(t=>[t.id,t.batchId])),batches=new Map((state.batches||[]).map(b=>[b.id,b])),groups=new Map();
+ for(const r of rows){const id=taskBatch.get(r.taskId)||r.batchId;if(!id)continue;if(!groups.has(id))groups.set(id,[]);groups.get(id).push(r);}
+ const tests=[...groups].map(([id,items])=>{const batch=batches.get(id),time=new Date(batch?.createdAt||items.map(r=>r.date).sort()[0]),timestamp=time.getTime(),date=shanghaiDay(time),label=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(time),a=analyse({...state,records:items},filters);return {id,date,from:date,to:date,current:false,testPeriod:true,timestamp,label,name:label+' 测试',batchName:batch?.name||'导入测试',a,total:a.geo.length,ours:a.entity.ours,cited:a.cited,rival:a.entity.rival};}).sort((a,b)=>a.timestamp-b.timestamp||a.id.localeCompare(b.id)).slice(-count);
+ return tests;
+}
+export function boardSourceTotals(week,state,provider){
+ const rows=week.a.seo.filter(r=>isSearchDaily(r)&&searchProvider(r,state)===provider),sum=key=>{const values=rows.map(r=>r[key]).filter(Number.isFinite);return values.length?values.reduce((n,v)=>n+v,0):null;};
+ const clicks=sum('clicks'),impressions=sum('impressions');return {clicks,impressions,ctr:clicks!==null&&impressions>0?clicks/impressions:null,days:new Set(rows.filter(r=>Number.isFinite(r.clicks)||Number.isFinite(r.impressions)).map(r=>shanghaiDay(r.date))).size};
+}
+export function boardMetricComparison(weeks,week,state,key,provider=''){
+ const previous=weeks.find(w=>w.from===new Date(Date.parse(week.from+'T00:00:00Z')-7*864e5).toISOString().slice(0,10));
+ const pick=w=>{if(!w)return [];if(key==='visits'){const rows=w.a.traffic.filter(r=>Number.isFinite(r.visits)),totals=rows.filter(r=>r.channel==='Cloudflare 全站');return totals.length?totals:rows;}return w.a.seo.filter(r=>isSearchDaily(r)&&Number.isFinite(r[key])&&(!provider||searchProvider(r,state)===provider));};
+ const currentRows=pick(week),priorRows=pick(previous),source=r=>key==='visits'?'Cloudflare':searchProvider(r,state),sources=[...new Set([...currentRows,...priorRows].map(source))].sort();
+ const offset=(r,w)=>Math.round((Date.parse(shanghaiDay(r.date)+'T00:00:00Z')-Date.parse(w.from+'T00:00:00Z'))/864e5);
+ const days=previous&&sources.length?Array.from({length:7},(_,i)=>i).filter(i=>sources.every(src=>currentRows.some(r=>source(r)===src&&offset(r,week)===i)&&priorRows.some(r=>source(r)===src&&offset(r,previous)===i))):[];
+ const sum=(rows,w)=>rows.filter(r=>days.includes(offset(r,w))).reduce((n,r)=>n+r[key],0),current=days.length?sum(currentRows,week):null,prior=days.length?sum(priorRows,previous):null;
+ const actual=currentRows.length?currentRows.reduce((n,r)=>n+r[key],0):null;
+ const dates=w=>days.map(i=>new Date(Date.parse(w.from+'T00:00:00Z')+i*864e5).toISOString().slice(5,10));
+ const label=w=>{const d=dates(w);return d.length===1?d[0]:d.length===days.at(-1)-days[0]+1?d[0]+'—'+d.at(-1):d.join('、');};
+ const utcFrom=days.length?new Date(Date.parse(week.from+'T00:00:00Z')+days[0]*864e5).toISOString().slice(0,10):'',utcEnd=days.length?new Date(Date.parse(week.from+'T00:00:00Z')+(days.at(-1)+1)*864e5).toISOString().slice(0,10):'';
+ return {actual,current,prior,days:days.length,sources,previous,utcFrom,utcEnd,period:days.length?label(week):'',priorPeriod:days.length?label(previous):'',change:prior>0?(current-prior)/prior:null};
+}
+export function bingCoverageMessage(state,from='',to=''){
+ const active=new Set((state.imports||[]).filter(b=>!b.revoked).map(b=>b.id));
+ const rows=(state.records||[]).map(normalizeSearchRecord).filter(r=>r.kind==='seo'&&!r.invalidatedAt&&active.has(r.batchId)&&searchProvider(r,state)==='Bing');
+ const dates=rs=>rs.map(r=>shanghaiDay(r.date)).filter(Boolean).sort();
+ const daily=dates(rows.filter(r=>r.dimension==='query-daily'||r.keyword==='（整站）'));
+ const ranks=dates(rows.filter(r=>r.dimension==='snapshot-query'&&Number.isFinite(r.position)));
+ const latest=daily.at(-1),rank=ranks.at(-1);
+ const missing=from&&to&&!daily.some(d=>d>=from&&d<=to);
+ const sync=(state.syncs||[]).filter(s=>/bing/i.test(s.source||'')).at(-1);
+ return [latest?'Bing 日数据最新至 '+latest:'尚未取得 Bing 日数据',rank?'排名参考最新至 '+rank:'尚未取得 Bing 排名参考',missing?'所选周 '+from+' 至 '+to+' 尚未取得日数据，旧数据不会移入本周':'',/ThrottleHost|限流|throttl/i.test(sync?.note||'')?'最近同步受到 Bing 限流，数据可能不完整，请稍后同步':'', 'API 排名保留原始精度；整数显示为 x.0 不代表有额外小数精度'].filter(Boolean).join('；')+'。';
+}
 export function bingWeeklyRankReference(state,keyword,from,to,site=''){
  const active=new Map((state.imports||[]).filter(b=>!b.revoked).map(b=>[b.id,b]));
  const host=v=>{try{return new URL(String(v).includes('://')?v:'https://'+v).hostname.replace(/^www\./,'');}catch{return String(v||'');}};
@@ -12,11 +46,12 @@ export function classifyAiReferrer(value){
  return platforms.find(([,domains])=>domains.some(d=>host===d||host.endsWith('.'+d)))?.[0]||null;
 }
 export function shanghaiDay(value){if(!value)return '';const d=new Date(value);return Number.isFinite(d.getTime())?new Date(d.getTime()+8*3600000).toISOString().slice(0,10):'';}
-export function weekStart(value){const day=shanghaiDay(value);if(!day)return '';const d=new Date(day+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10);}
+export function weekStart(value){const day=shanghaiDay(value);if(!day)return '';const d=new Date(day+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-d.getUTCDay());return d.toISOString().slice(0,10);}
 export function normalizeSearchRecord(r){
  if(r.kind==='seo'&&r.keyword&&r.raw?.trafficEndpoint==='GetQueryTrafficStats'&&r.raw?.trafficQuery===r.keyword&&!r.page&&shanghaiDay(r.date))return {...r,dimension:'query-daily',date:r.date,position:null};
  return r;
 }
+export function isSearchDaily(r){return r.keyword==='（整站）'||r.dimension==='daily'||(!r.keyword&&!r.page&&!r.dimension&&(Number.isFinite(r.clicks)||Number.isFinite(r.impressions)));}
 export function weeklyAnalyses(state,count=8,filters={},now=new Date()){
  state={...state,records:state.records.map(normalizeSearchRecord)};
  const current=weekStart(now),first=new Date(current+'T00:00:00Z');first.setUTCDate(first.getUTCDate()-7*(count-1));
@@ -25,18 +60,50 @@ export function weeklyAnalyses(state,count=8,filters={},now=new Date()){
  const a=analyse({...state,records},filters);
  // Site totals, query dimensions and page dimensions describe the same clicks.
  // Choose a single dimension per source rather than adding them together.
- const chosen=[];for(const source of new Set(a.seo.map(r=>searchProvider(r,state)))){const rs=a.seo.filter(r=>searchProvider(r,state)===source),daily=rs.filter(r=>r.keyword==='（整站）'||r.dimension==='daily'),queries=rs.filter(r=>r.keyword&&r.keyword!=='（整站）');chosen.push(...(daily.length?daily:queries.length?queries:rs.filter(r=>r.page)));}
- const clicks=chosen.reduce((n,r)=>n+(r.clicks||0),0),impressions=chosen.reduce((n,r)=>n+(r.impressions||0),0);a.seoAgg.totals={...a.seoAgg.totals,clicks,impressions,ctr:impressions?clicks/impressions:null};
+ const chosen=[];for(const source of new Set(a.seo.map(r=>searchProvider(r,state)))){const rs=a.seo.filter(r=>searchProvider(r,state)===source),daily=rs.filter(isSearchDaily),queries=rs.filter(r=>r.keyword&&r.keyword!=='（整站）');chosen.push(...(daily.length?daily:queries.length?queries:rs.filter(r=>r.page)));}
+ const metricSum=key=>{const values=chosen.map(r=>r[key]).filter(Number.isFinite);return values.length?values.reduce((n,v)=>n+v,0):null;};
+ const clicks=metricSum('clicks'),impressions=metricSum('impressions');a.seoAgg.totals={...a.seoAgg.totals,clicks,impressions,ctr:Number.isFinite(clicks)&&impressions>0?clicks/impressions:null};
  return {id:from,date:from,from,to,current:from===current,name:from+' 至 '+to,a,total:a.geo.length,ours:a.entity.ours,cited:a.cited,rival:a.entity.rival};});
 }
 export function searchProvider(r,state){const b=(state.imports||[]).find(b=>b.id===r.batchId);const source=r.provider||b?.provider||b?.sourceLabel||r.location||'';return /bing/i.test(source)?'Bing':/google search console|gsc/i.test(source)?'GSC':/cloudflare/i.test(source)?'Cloudflare':'文件导入';}
 export function isUnweeklyRecord(r,state){r=normalizeSearchRecord(r);const b=(state.imports||[]).find(b=>b.id===r.batchId);return !!((r.kind==='seo'&&!r.date&&(r.keyword||r.page))||r.dateRange||r.periodFrom||r.periodTo||String(r.dimension||'').startsWith('snapshot')||r.metrics?.periodType==='cumulative'||parseDateRange(r.raw?.['日期范围']||r.raw?.['Date range'])||(r.kind==='seo'&&searchProvider(r,state)==='Bing'&&b?.api&&r.keyword!=='（整站）'&&r.dimension!=='query-daily'));}
+export function weeklyCoverage(week,state){
+ const sourceDays=[...new Set(week.a.seo.map(r=>searchProvider(r,state)))].map(source=>{
+  const rows=week.a.seo.filter(r=>searchProvider(r,state)===source);
+  const totals=rows.filter(isSearchDaily);
+  const days=new Set((totals.length?totals:rows).map(r=>shanghaiDay(r.date)).filter(d=>d>=week.from&&d<=week.to)).size;
+  return {source,days};
+ });
+ const trafficDays=new Set(week.a.traffic.map(r=>shanghaiDay(r.date)).filter(d=>d>=week.from&&d<=week.to)).size;
+ return {searchDays:sourceDays.length?Math.min(...sourceDays.map(x=>x.days)):0,trafficDays,sourceDays,searchLabel:sourceDays.length?sourceDays.map(x=>x.source+' '+x.days+'/7天').join('；'):'暂无搜索数据',trafficLabel:'Cloudflare '+trafficDays+'/7天'};
+}
+export function importedPageReport(state,source,from,to){
+ const candidates=(state.imports||[]).filter(b=>!b.revoked&&!b.api&&searchProvider({batchId:b.id},state)===source).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+ for(const batch of candidates){const rows=(state.records||[]).filter(r=>r.batchId===batch.id&&r.kind==='seo'&&r.page&&!r.invalidatedAt&&r.periodFrom&&r.periodFrom<=to&&r.periodTo>=from);if(rows.length)return {rows,label:rows[0].periodFrom+' 至 '+rows[0].periodTo};}
+ return {rows:[],label:''};
+}
+export function keywordReportComparison(state,source,from,to){
+ const batches=(state.imports||[]).filter(b=>!b.revoked&&!b.api&&searchProvider({batchId:b.id},state)===source);
+ const candidates=batches.map(b=>{const rows=(state.records||[]).filter(r=>r.batchId===b.id&&r.kind==='seo'&&r.keyword&&r.keyword!=='（整站）'&&!r.page&&!r.invalidatedAt);const first=rows[0];return {b,rows,from:first?.periodFrom||'',to:first?.periodTo||''};}).filter(x=>x.rows.length).sort((a,b)=>String(b.b.createdAt).localeCompare(String(a.b.createdAt)));
+ const current=candidates.find(x=>!x.from||x.from<=to&&x.to>=from);
+ if(!current)return {rows:[],label:'暂无导入报表',previousLabel:'无',comparable:false};
+ const previous=candidates.find(x=>x!==current&&x.b.createdAt<current.b.createdAt&&(!x.to||x.to<=current.from));
+ const label=x=>x?(x.from?x.from+' 至 '+x.to:x.b.sourceLabel||x.b.name):'无';
+ const prior=new Map((previous?.rows||[]).map(r=>[r.keyword,r]));
+ const comparable=!!(previous&&current.from&&previous.from&&previous.to<current.from&&Date.parse(current.from)-Date.parse(previous.to)===864e5&&Date.parse(current.to)-Date.parse(current.from)===Date.parse(previous.to)-Date.parse(previous.from));
+ return {label:label(current),previousLabel:label(previous),comparable,rows:current.rows.map(r=>{const p=prior.get(r.keyword);return {name:r.keyword,source,clicks:r.clicks,impressions:r.impressions,ctr:r.impressions>0?r.clicks/r.impressions:null,position:r.position,previousPosition:p?.position??null,positionChange:Number.isFinite(r.position)&&Number.isFinite(p?.position)?p.position-r.position:null};})};
+}
+export function bingPortalSnapshots(state){
+ const batch=(state.imports||[]).filter(b=>!b.revoked&&/^Bing 后台报表/.test(b.sourceLabel||'')).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+ if(!batch)return [];
+ return (state.records||[]).filter(r=>r.batchId===batch.id&&r.kind==='seo'&&r.keyword&&!r.page&&!r.invalidatedAt).map(r=>({name:r.keyword,source:'Bing',site:batch.site||state.brand?.domain||'未知',date:batch.sourceLabel.replace(/^Bing 后台报表[：:]?\s*/,''),impressions:r.impressions,clicks:r.clicks,position:r.position,ctr:r.impressions>0?r.clicks/r.impressions:null,basis:'Bing 后台原始报表'}));
+}
 export function latestKeywordSnapshots(state){
  const latest=new Map(),rows=[];
  const normalizeSite=value=>{let site=String(value||'').trim().toLowerCase();if(!site)return '';try{return new URL(site.includes('://')?site:'https://'+site).hostname.replace(/^www\./,'');}catch{return site;}};
  for(const r of state.records||[]){
   const batch=(state.imports||[]).find(b=>b.id===r.batchId);
-  if(r.kind!=='seo'||!r.keyword||r.keyword==='（整站）'||r.page||r.invalidatedAt||batch?.revoked||!isUnweeklyRecord(r,state))continue;
+  if(r.kind!=='seo'||!r.keyword||r.keyword==='（整站）'||r.page||r.invalidatedAt||batch?.revoked||/^Bing 后台报表/.test(batch?.sourceLabel||'')||!isUnweeklyRecord(r,state))continue;
   const source=searchProvider(r,state),site=normalizeSite(r.site||batch?.site);
   const signature=JSON.stringify([source,r.keyword,shanghaiDay(r.date),r.impressions??null,r.clicks??null,r.position??null]);
   rows.push({r,batch,source,site,signature});
@@ -64,8 +131,8 @@ export const FIELDS = {
   platform:['platform','platformId','平台','模型平台'],date:['sampled_at','sampledAt','date','日期','采样时间','时间','日期范围','Date range'],
   citations:['citations','引用','引用链接'],searchedSources:['searchedSources','searched','检索来源','搜索来源','检索列表','参考资料'],sourceUrl:['source_url','pageUrl','来源链接','对话链接'],
   group:['group','题型','问题类型'],mode:['search_mode','searchMode','搜索模式'],locale:['locale','语言'],region:['region','地区'],
-  keyword:['keyword','关键词','搜索词'],page:['page','url','页面','落地页'],clicks:['clicks','点击','点击次数'],impressions:['impressions','曝光','展示次数','展示'],
-  visits:['visits','访问量','sessions'],downloads:['downloads','下载量'],channel:['channel','渠道','来源'],position:['position','排名','平均排名']
+  keyword:['keyword','keywords','query','关键词','搜索词'],page:['page','url','页面','落地页'],clicks:['clicks','点击','点击次数'],impressions:['impressions','曝光','展示次数','展示'],
+  visits:['visits','访问量','sessions'],downloads:['downloads','下载量'],channel:['channel','渠道','来源'],position:['position','Avg. Position','Avg Position','Average Position','平均位置','排名','平均排名']
 };
 export function publicUrl(value) {
   let u; try {u=new URL(value);} catch {throw Error('请输入完整的 HTTPS 网站地址');}
@@ -74,6 +141,19 @@ export function publicUrl(value) {
 }
 export function safeUrl(value) { try {const u=new URL(value); return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password?u.href:'';} catch{return '';}}
 export function mappingFor(headers) {return Object.fromEntries(Object.entries(FIELDS).map(([key,names])=>[key,headers.find(h=>names.some(n=>n.toLowerCase()===h.toLowerCase().trim()))||'']));}
+export function parseBingPortalCSV(text){
+ try{return parseCSV(text);}catch(error){
+  const lines=String(text).replace(/^\uFEFF/,'').trimEnd().split(/\r?\n/);
+  if(lines[0]!== '"Keyword","Impressions","Clicks","CTR","Avg. Position"')throw error;
+  return lines.slice(1).map((line,index)=>{
+   // Bing's own export can leave a quote inside the keyword unescaped.
+   // Recover only its exact five-column numeric suffix, never arbitrary CSV.
+   const m=/^"(.*)","(\d+)","(\d+)","([\d.eE+%-]+)","([\d.eE+-]+)"$/.exec(line);
+   if(!m||!Number.isFinite(Number(m[5])))throw Error('Bing 导出第 '+(index+2)+' 行无法可靠解析');
+   return {Keyword:m[1].replaceAll('""','"'),Impressions:m[2],Clicks:m[3],CTR:m[4],'Avg. Position':m[5]};
+  });
+ }
+}
 export function parseCSV(text) {
   const delimiter=text.split(/\r?\n/)[0].includes('\t')?'\t':',';
   const rows=[]; let row=[], cell='', quoted=false;
@@ -192,9 +272,8 @@ export function entitySignalScan(r,brand=initialState().brand){
   if(/github\.com[\s/]*dataelem(?:ent)?/i.test(text)||repoTextRe.test(text))ours.push('正文出现 GitHub 官方仓库 dataelement/dsh*');
   // DataElem 锚定必须是"出品关系"句式：裸关键词会误伤"（anywhere-labs、dataelement、qufei1993 等）都是非官方"这类把官方组织列进 fork 名单的回答。
   if(/\bDSH(?:\s+Desktop)?\s+by\s+DataElem(?:ent)?\b/i.test(text)||/\bDataElem(?:ent)?\b.{0,16}(?:出品|开发|旗下|维护|打造|构建|发布).{0,16}\bDSH(?:\s+Desktop)?\b/i.test(text)||/\bDSH(?:\s+Desktop)?\b.{0,16}(?:出品|开发|旗下|维护|打造|构建|发布).{0,16}\bDataElem(?:ent)?\b/i.test(text)||/\bDSH(?:\s+Desktop)?\b.{0,12}(?:由|是|来自).{0,12}\bDataElem(?:ent)?\b/i.test(text))ours.push('正文写明 DSH Desktop by DataElem');
-  // 问题锚定：问句自带官网域名或官方仓库地址时，整条问答的主体即我方
-  if(domainRe.test(question))ours.push('问题锚定官网域名 '+domain);
-  if(/github\.com[\s/]*dataelem(?:ent)?/i.test(question)||repoTextRe.test(question))ours.push('问题锚定官方仓库 dataelement/dsh*');
+  // A prompt naming our website is not evidence that the answer identified us.
+  if(/\bDSH\s+Desktop\s*\n(?:全称[：:]\s*)?DeepSeek\s+Harness\s+Desktop[，,]\s*是\s+DataElem(?:ent)?\s*团队(?:开发|出品)/i.test(text))ours.push('正文明确写明 Dataelem 团队开发 DSH Desktop');
   // 竞品信号：除官方之外的一切同名产品——配置的同名实体名单与内置名单取并集（老数据自动获得新增实体）、非官方同名仓库、非官方同名站点
   const rivals=[...new Set([...(Array.isArray(brand.entityRivals)?brand.entityRivals:[]),...DEFAULT_ENTITY_RIVALS])].map(x=>String(x).trim()).filter(Boolean);
   const citeText=cites.join(' ').toLowerCase();
@@ -220,8 +299,79 @@ export function autoJudgeEntity(r,brand=initialState().brand){
   const entity=ours.length&&rival.length?'mixed':ours.length?'ours':rival.length?'rival':'';
   return {entity,signals:[...ours,...rival],source:'auto'};
 }
+// Compare one answer for each shared platform/question using the same rules in both
+// periods. Stored manual/AI judgements remain evidence, never comparison inputs.
+// Callers supply the valid GEO rows from analyse(); missing/ambiguous pairs are
+// excluded from both denominators, while new/removed platforms stay separate.
+export function compareGeoCohort(previousRecords=[],currentRecords=[],brand={}){
+  const previousRows=Array.isArray(previousRecords)?previousRecords:[];
+  const currentRows=Array.isArray(currentRecords)?currentRecords:[];
+  const normalized=value=>String(value??'').trim().replace(/\s+/g,' ');
+  const platform=row=>{
+    const values=[row?.platformId,row?.platform].map(normalized).filter(Boolean);
+    const preset=PRESETS.find(p=>values.some(value=>value.toLowerCase()===p.id.toLowerCase()||value.toLowerCase()===p.name.toLowerCase()));
+    const name=preset?.name||normalized(row?.platform)||normalized(row?.platformId);
+    return {key:preset?.id||name.toLowerCase(),name};
+  };
+  const index=rows=>{
+    const keys=new Map(),platforms=new Map();let missingIdentity=0;
+    for(const row of rows){
+      const p=platform(row),question=normalized(row?.question);
+      if(p.key){if(!platforms.has(p.key))platforms.set(p.key,{name:p.name,rows:[]});platforms.get(p.key).rows.push(row);}
+      if(!p.key||!question){missingIdentity++;continue;}
+      const key=JSON.stringify([p.key,question]);
+      if(!keys.has(key))keys.set(key,{platform:p.key,rows:[]});
+      keys.get(key).rows.push(row);
+    }
+    return {keys,platforms,missingIdentity};
+  };
+  const prior=index(previousRows),current=index(currentRows);
+  const pairedPrevious=[],pairedCurrent=[],matchedPlatforms=new Set();
+  for(const [key,before] of prior.keys){
+    const after=current.keys.get(key);
+    if(before.rows.length!==1||after?.rows.length!==1)continue;
+    pairedPrevious.push(before.rows[0]);pairedCurrent.push(after.rows[0]);matchedPlatforms.add(before.platform);
+  }
+  const domain=String(brand.domain||'').trim().toLowerCase().replace(/^www\./,'');
+  const siteHit=raw=>{try{return !!domain&&new URL(canonicalUrl(raw)).hostname.toLowerCase().replace(/^www\./,'')===domain;}catch{return false;}};
+  const summarize=rows=>{
+    const result={total:rows.length,ours:0,mixed:0,rival:0,unknown:0,cited:0,website:0};
+    for(const row of rows){
+      const entity=autoJudgeEntity(row,brand).entity;
+      result[['ours','mixed','rival'].includes(entity)?entity:'unknown']++;
+      const citations=Array.isArray(row.citations)?row.citations:[];
+      if(citations.some(raw=>isOfficialCitation(raw,brand)))result.cited++;
+      if(citations.some(siteHit))result.website++;
+    }
+    return result;
+  };
+  const order=key=>{const i=PRESETS.findIndex(p=>p.id===key);return i<0?PRESETS.length:i;};
+  const ordered=keys=>[...keys].sort((a,b)=>order(a)-order(b)||a.localeCompare(b));
+  const separate=(source,other)=>ordered([...source.platforms.keys()].filter(key=>!other.platforms.has(key))).map(key=>{
+    const p=source.platforms.get(key);return {name:p.name,...summarize(p.rows)};
+  });
+  const duplicates=idx=>new Set([...idx.keys].filter(([,bucket])=>bucket.rows.length>1).map(([key])=>key));
+  const previousDuplicates=duplicates(prior),currentDuplicates=duplicates(current);
+  return {
+    basis:'shared-platform-question-unified-rules',
+    previous:summarize(pairedPrevious),current:summarize(pairedCurrent),
+    platforms:ordered(matchedPlatforms).map(key=>prior.platforms.get(key).name),
+    addedPlatforms:separate(current,prior),removedPlatforms:separate(prior,current),
+    excluded:{previous:previousRows.length-pairedPrevious.length,current:currentRows.length-pairedCurrent.length,
+      duplicateKeys:{previous:previousDuplicates.size,current:currentDuplicates.size,either:new Set([...previousDuplicates,...currentDuplicates]).size},
+      missingIdentity:{previous:prior.missingIdentity,current:current.missingIdentity}},
+  };
+}
 export function isOursSignal(r,brand=initialState().brand){
-  return r.entity==='ours'||entitySignalScan(r,brand).ours.length>0;
+  return resolvedEntity(r,brand).entity==='ours';
+}
+export function resolvedEntity(r,brand=initialState().brand){
+ const manual=r.entity&&!['auto','auto-llm'].includes(r.entitySource);
+ if(manual)return {entity:r.entity,source:'manual',signals:r.entitySignals||[]};
+ const scan=autoJudgeEntity(r,brand);
+ if(scan.entity)return scan;
+ if(r.entity==='ours')return {entity:'unknown',source:r.entitySource||'auto',signals:['原始回答缺少可核验的我方归属证据，旧自动判定不计入本品']};
+ return {entity:r.entity||'',source:r.entitySource||'',signals:r.entitySignals||[]};
 }
 // Formal citation coverage, deduplicated per answer/hostname. Search results are not citations.
 export function citationRanking(records,brand={}) {
@@ -267,8 +417,7 @@ export function analyse(state,filter={}) {
   // 有效主体：人工判定优先；已固化的信号/LLM 判定按其来源计数；其余按确定性信号即时自主判定（官网/GitHub 仓库/DataElem 锚定 vs 同名实体）。
   // 判定写到全部有效 GEO 记录上（含筛选外），byBatch 与动作归因需要跨批次的同一口径。
   for(const r of allGeo){
-    if(r.entity){r.entityEffective=r.entity;r.entitySource=(r.entitySource==='auto'||r.entitySource==='auto-llm')&&r.entityJudgedAt?r.entitySource:'manual';r.entitySignals=r.entitySignals||[];}
-    else{const auto=autoJudgeEntity(r,state.brand);r.entityEffective=auto.entity;r.entitySource=auto.entity?'auto':'';r.entitySignals=auto.signals;}
+    const verdict=resolvedEntity(r,state.brand);r.entityEffective=verdict.entity;r.entitySource=verdict.source;r.entitySignals=verdict.signals;
   }
   const mentions=geo.filter(r=>state.brand.aliases.some(a=>containsBrand(r.answer,a)));
   const entityOurs=geo.filter(r=>r.entityEffective==='ours'),entityMixed=geo.filter(r=>r.entityEffective==='mixed'),entityRival=geo.filter(r=>r.entityEffective==='rival'),entityUnjudged=geo.filter(r=>!r.entityEffective||r.entityEffective==='unknown');
@@ -496,4 +645,16 @@ export function reportActionPlan(state){
   }
   actions.sort((a,b)=>a.priority.localeCompare(b.priority)||String(b.sourceAt).localeCompare(String(a.sourceAt))||a.ordinal-b.ordinal);
   return {report:current.sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)))[0]||null,reports:current,actions};
+}
+
+// Completion history survives replacement of the current recommendation list.
+export function completedActionHistory(state,current=[]){
+ const catalog=new Map();
+ for(const report of state.reports||[]){
+  const parent=(state.reports||[]).find(r=>r.id===report.parentId);
+  const rows=report.kind==='seo-snapshot'?seoActionRows(report,parent):reportActionRows(report,state);
+  for(const row of rows){const key=reportActionKey(report,row.ordinal);catalog.set(key,{...row,key});}
+ }
+ for(const row of current)if(!catalog.has(row.key))catalog.set(row.key,row);
+ return Object.entries(state.actionStates||{}).filter(([,st])=>st.status==='done').map(([key,st])=>({...catalog.get(key),key,title:catalog.get(key)?.title||st.title||'历史已完成行动（'+key+'）',doneAt:st.doneAt||''})).sort((a,b)=>b.doneAt.localeCompare(a.doneAt));
 }
