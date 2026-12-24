@@ -45,6 +45,7 @@
   "author": "gjz18342624299-arch",
   "files": [
     "index.js",
+    "session-model.js",
     "client.js",
     "core.js",
     "analysis.js",

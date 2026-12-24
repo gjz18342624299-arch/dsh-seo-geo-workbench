@@ -1,3 +1,4 @@
+import { configureSession as configureSessionModel } from './session-model.js';
 import {SeoJobs} from './seo-jobs.js';
 import {readSeoReport} from './seo-report-reader.js';
 import {QuestionJobs} from './question-jobs.js';
@@ -50,18 +51,7 @@ export async function apply(ctx, options={}) {
   const assets={
     '/api/seo-geo-v3/analysis.js':[join(directory,'analysis.js'),'text/javascript; charset=utf-8'],
   };
-  const configureSession=async a=>{
-    if(a.catalog)return ctx.sessionController.modelCatalog();
-    const ownership=ctx.get('desktopWorkbenchOwnership');
-    if(!ownership)throw Error('请使用支持正式工作台会话归属的 DSH Desktop');
-    const owned=await ownership.read();
-    if(owned.sessionBindings[a.sessionId]!=='gjz18342624299-arch/dsh-seo-geo-workbench')throw Error('不能配置不属于此工作台的会话');
-    const found=await ctx.sessionController.agents.resolveAgent(a.sessionId);if(found.error)throw found.error;const agent=found.agent;
-    const defaults=ctx.sessionController.agents.selectionFor(agent).current;
-    const selected=await ctx.llm.resolveCallConfig({...(a.provider&&a.model?{provider:a.provider,model:a.model}:defaults),...(a.reasoningEffort?{reasoningEffort:a.reasoningEffort}:{})});
-    ctx.sessionController.agents.selectForNextRequest(agent,{provider:selected.provider,model:selected.model,...(selected.reasoningEffort?{reasoningEffort:selected.reasoningEffort}:{})});
-    return {provider:selected.provider,model:selected.model,reasoningEffort:selected.reasoningEffort||'default'};
-  };
+  const configureSession = request => configureSessionModel(ctx, request);
   // LLM 兜底主体判定：确定性信号为零但提及品牌的样本，入库即判、30 秒扫描补齐；每条只判一次并落库。
   const judgeState={running:false,attempts:new Map(),judgedTotal:0,lastRunAt:'',lastError:'',lastRoute:''};
   const resolveJudgeRoute=()=>{
